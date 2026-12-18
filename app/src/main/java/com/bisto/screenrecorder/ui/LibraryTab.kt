@@ -43,7 +43,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.bisto.screenrecorder.core.BookmarkStore
 import com.bisto.screenrecorder.core.Format
+import com.bisto.screenrecorder.core.SmartStore
+import com.bisto.screenrecorder.core.SmartText
+import com.bisto.screenrecorder.core.TranscriptSegment
 import com.bisto.screenrecorder.library.LibrarySort
 import com.bisto.screenrecorder.library.RecordingItem
 import com.bisto.screenrecorder.library.RecordingsRepository
@@ -89,9 +93,21 @@ fun LibraryTab(
 
     var items by remember { mutableStateOf<List<RecordingItem>?>(null) }
     var favorites by remember { mutableStateOf<Set<String>>(emptySet()) }
+    // V4: transcripts + tags keyed by sanitized recording name.
+    var transcripts by remember {
+        mutableStateOf<Map<String, List<TranscriptSegment>>>(emptyMap())
+    }
+    var tagsByKey by remember { mutableStateOf<Map<String, List<String>>>(emptyMap()) }
+    var tagFilter by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(refreshKey, reloadCounter) {
-        val (loaded, favs) = withContext(Dispatchers.IO) {
-            repository.listRecordings() to repository.favorites()
+        val loaded = withContext(Dispatchers.IO) { repository.listRecordings() }
+        val favs = withContext(Dispatchers.IO) { repository.favorites() }
+        transcripts = withContext(Dispatchers.IO) { SmartStore.allTranscripts(context) }
+        tagsByKey = withContext(Dispatchers.IO) {
+            loaded.associate {
+                BookmarkStore.sanitizeFileName(it.name) to
+                    SmartStore.loadMeta(context, it.name).tags
+            }
         }
         items = loaded
         favorites = favs
@@ -100,10 +116,25 @@ fun LibraryTab(
         selected = selected.intersect(existing)
     }
 
+    fun keyOf(item: RecordingItem) = BookmarkStore.sanitizeFileName(item.name)
+    val allTags = tagsByKey.values.flatten().distinct().sorted()
     val visible = items
-        ?.searched(query)
+        ?.let { list ->
+            if (query.isBlank()) list else list.filter { item ->
+                item.name.contains(query, ignoreCase = true) ||
+                    SmartText.transcriptContains(
+                        transcripts[keyOf(item)].orEmpty(), query) ||
+                    tagsByKey[keyOf(item)].orEmpty()
+                        .any { it.contains(query, ignoreCase = true) }
+            }
+        }
         ?.let { list ->
             if (favoritesOnly) list.filter { it.name in favorites } else list
+        }
+        ?.let { list ->
+            val tag = tagFilter
+            if (tag == null) list
+            else list.filter { tag in tagsByKey[keyOf(it)].orEmpty() }
         }
         ?.sortedBy(sort)
     val selectedItems = items.orEmpty().filter { it.uri.toString() in selected }
@@ -122,7 +153,7 @@ fun LibraryTab(
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
-                label = { Text("Search recordings") },
+                label = { Text("Search name, transcript, tags") },
                 singleLine = true,
                 modifier = Modifier.weight(1f),
             )
@@ -168,6 +199,26 @@ fun LibraryTab(
                 if (!selectMode) selected = emptySet()
             }) {
                 Text(if (selectMode) "Done" else "Select")
+            }
+        }
+
+        if (allTags.isNotEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FilterChip(
+                    selected = tagFilter == null,
+                    onClick = { tagFilter = null },
+                    label = { Text("All tags") },
+                )
+                for (tag in allTags.take(6)) {
+                    FilterChip(
+                        selected = tagFilter == tag,
+                        onClick = { tagFilter = if (tagFilter == tag) null else tag },
+                        label = { Text("#$tag") },
+                    )
+                }
             }
         }
 
@@ -231,7 +282,7 @@ fun LibraryTab(
                             favoritesOnly ->
                                 "Tap the ☆ on a recording to favorite it."
                             query.isNotBlank() ->
-                                "No recording name contains \"$query\"."
+                                "Nothing matches \"$query\" in names, transcripts or tags."
                             else ->
                                 "Recordings you make appear here and in " +
                                     "Movies/ScreenRecorder, visible to your gallery app."
@@ -247,6 +298,9 @@ fun LibraryTab(
                         item = item,
                         repository = repository,
                         isFavorite = item.name in favorites,
+                        hasTranscript = transcripts[keyOf(item)]
+                            ?.isNotEmpty() == true,
+                        tags = tagsByKey[keyOf(item)].orEmpty(),
                         selectMode = selectMode,
                         isSelected = uriKey in selected,
                         onToggleSelect = {
@@ -351,8 +405,14 @@ fun LibraryTab(
     }
 
     renameTarget?.let { item ->
+        val suggestion = remember(item.uri) {
+            val segs = transcripts[BookmarkStore.sanitizeFileName(item.name)]
+                .orEmpty()
+            if (segs.isEmpty()) null else SmartText.suggestTitle(
+                segs, item.name.removeSuffix(".mp4"))
+        }
         var newName by remember(item.uri) {
-            mutableStateOf(item.name.removeSuffix(".mp4"))
+            mutableStateOf(suggestion ?: item.name.removeSuffix(".mp4"))
         }
         AlertDialog(
             onDismissRequest = { renameTarget = null },
@@ -364,6 +424,9 @@ fun LibraryTab(
                     label = { Text("Name") },
                     singleLine = true,
                     suffix = { Text(".mp4") },
+                    supportingText = if (suggestion != null) {
+                        { Text("✨ Suggested from transcript") }
+                    } else null,
                 )
             },
             confirmButton = {
@@ -395,6 +458,8 @@ private fun RecordingRow(
     item: RecordingItem,
     repository: RecordingsRepository,
     isFavorite: Boolean,
+    hasTranscript: Boolean = false,
+    tags: List<String> = emptyList(),
     selectMode: Boolean,
     isSelected: Boolean,
     onToggleSelect: () -> Unit,
@@ -468,6 +533,13 @@ private fun RecordingRow(
                     color = LeklaroColors.Muted, fontSize = 13.sp,
                 )
                 Text(dateText, color = LeklaroColors.Muted, fontSize = 12.sp)
+                if (hasTranscript || tags.isNotEmpty()) {
+                    Text(
+                        (if (hasTranscript) "💬 transcript  " else "") +
+                            tags.joinToString(" ") { "#$it" },
+                        color = LeklaroColors.Cyan, fontSize = 12.sp, maxLines = 1,
+                    )
+                }
                 if (!selectMode) {
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         TextButton(onClick = onPlay) { Text("Play") }

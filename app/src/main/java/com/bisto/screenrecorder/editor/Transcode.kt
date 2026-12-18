@@ -1,0 +1,1191 @@
+package com.bisto.screenrecorder.editor
+
+import android.content.ContentValues
+import android.content.Context
+import android.graphics.SurfaceTexture
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaMetadataRetriever
+import android.media.MediaMuxer
+import android.net.Uri
+import android.opengl.EGL14
+import android.opengl.EGLConfig
+import android.opengl.EGLContext
+import android.opengl.EGLDisplay
+import android.opengl.EGLExt
+import android.opengl.EGLSurface
+import android.opengl.GLES11Ext
+import android.opengl.GLES20
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.ParcelFileDescriptor
+import android.provider.MediaStore
+import android.view.Surface
+import com.bisto.screenrecorder.core.CrashLog
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
+import kotlin.math.roundToInt
+
+/**
+ * Re-encoding editor operations (the counterpart to the lossless
+ * sample-copy operations in [VideoEditor] / [VideoEditorPro]).
+ *
+ * - [cropResize] decodes the video track with [MediaCodec] into a
+ *   [SurfaceTexture], renders the centered crop rectangle (see
+ *   [CropGeometry]) through OpenGL ES onto an H.264 encoder input surface,
+ *   and sample-copies the audio track(s) unchanged into the same MP4.
+ *   Rotation metadata is *baked into the pixels*: geometry is computed in
+ *   display space and the output carries no orientation hint, so the crop
+ *   aspect is what the user sees regardless of player rotation support.
+ *   This always re-encodes — including [CropAspect.ORIGINAL] with no
+ *   downscale — so it is slower than real time on some devices and loses
+ *   a generation of quality; callers that need neither crop nor resize
+ *   should prefer a sample-copy operation instead.
+ * - [silenceTrim] keeps a list of time ranges (e.g. the non-silent parts
+ *   found by an analyser) and concatenates them by sample copy, like
+ *   [VideoEditorPro.mergeCopy] but within one file. No re-encode, so each
+ *   kept range can only start at the sync (key) frame at or before its
+ *   requested start: up to one GOP (typically 1-2 s) of the preceding
+ *   "silence" may survive at each join, audio included so A/V stay in
+ *   sync. Frame-exact joins would need the decode/encode path.
+ *
+ * Both write a new pending MediaStore entry in Movies/ScreenRecorder and
+ * publish it only on success; the original is never modified. Both are
+ * blocking — call them off the main thread. They never throw: failures
+ * (including cancellation via `isCancelled`) come back as
+ * [Result.failure] with a readable message, are logged via [CrashLog]
+ * (cancellation excepted), and any half-written pending entry is deleted.
+ * `onProgress` receives 0f..1f on the calling thread, throttled to 1%
+ * steps; a throwing progress/cancellation callback cannot fail the export
+ * (a throwing `isCancelled` is treated as "not cancelled").
+ */
+object Transcode {
+
+    private const val MIME_AVC = "video/avc"
+    private const val DEQUEUE_TIMEOUT_US = 10_000L
+
+    /**
+     * Crop the video to [aspect] (centered, display space), downscale so
+     * the long edge is at most [maxLongEdge] (<= 0 means no cap; never
+     * upscales), re-encode as H.264, sample-copy audio, and publish the
+     * result as [outName] in Movies/ScreenRecorder. [outName] is
+     * sanitized (path separators stripped, ".mp4" appended when missing,
+     * blank falls back to "recording_crop.mp4").
+     *
+     * Limits: only the first video track is transcoded; audio must be
+     * MP4-muxable as-is (AAC from this app's recordings is) or the export
+     * fails rather than silently dropping sound. HDR/color metadata is
+     * passed to the decoder when present but the output is plain SDR
+     * H.264, so HDR sources will tone-map however the decoder/GL path
+     * does by default. Bitrate follows the source bitrate scaled by the
+     * pixel-count ratio when known, else an estimate from size/fps.
+     */
+    fun cropResize(
+        context: Context,
+        uri: Uri,
+        aspect: CropAspect,
+        maxLongEdge: Int,
+        outName: String,
+        onProgress: (Float) -> Unit = {},
+        isCancelled: () -> Boolean = { false },
+    ): Result<Uri> {
+        var videoExtractor: MediaExtractor? = null
+        var audioExtractor: MediaExtractor? = null
+        var decoder: MediaCodec? = null
+        var encoder: MediaCodec? = null
+        var encoderSurface: Surface? = null
+        var gl: GlCropRenderer? = null
+        var muxer: MediaMuxer? = null
+        var pfd: ParcelFileDescriptor? = null
+        var pendingUri: Uri? = null
+        var muxerStarted = false
+        var completed = false
+        return try {
+            reportProgress(onProgress, 0f)
+            if (cancelled(isCancelled)) throw TranscodeCancelledException()
+
+            val videoEx = MediaExtractor().apply { setDataSource(context, uri, null) }
+            videoExtractor = videoEx
+            var videoIndex = -1
+            val audioIndices = mutableListOf<Int>()
+            var audioMaxInputSize = 64 * 1024
+            for (i in 0 until videoEx.trackCount) {
+                val format = videoEx.getTrackFormat(i)
+                val mime = format.getString(MediaFormat.KEY_MIME).orEmpty()
+                when {
+                    mime.startsWith("video/") && videoIndex < 0 -> videoIndex = i
+                    mime.startsWith("audio/") -> {
+                        audioIndices += i
+                        intOrNull(format, MediaFormat.KEY_MAX_INPUT_SIZE)?.let {
+                            audioMaxInputSize = maxOf(audioMaxInputSize, it)
+                        }
+                    }
+                }
+            }
+            if (videoIndex < 0) {
+                return failure("cropResize", "The recording has no video track to crop.")
+            }
+            val srcFormat = videoEx.getTrackFormat(videoIndex)
+            val srcMime = srcFormat.getString(MediaFormat.KEY_MIME).orEmpty()
+            val srcW = intOrNull(srcFormat, MediaFormat.KEY_WIDTH) ?: 0
+            val srcH = intOrNull(srcFormat, MediaFormat.KEY_HEIGHT) ?: 0
+            if (srcW < 2 || srcH < 2) {
+                return failure(
+                    "cropResize",
+                    "Could not read the recording's frame size (${srcW}x$srcH).",
+                )
+            }
+            videoEx.selectTrack(videoIndex)
+
+            // Geometry in display space; rotation is baked in by the GL
+            // texture coordinates, so the output needs no orientation hint.
+            val rotation = probeRotation(context, uri)
+            val displayW = if (rotation == 90 || rotation == 270) srcH else srcW
+            val displayH = if (rotation == 90 || rotation == 270) srcW else srcH
+            val rect = CropGeometry.cropRect(displayW, displayH, aspect)
+            val (outW, outH) =
+                CropGeometry.outputSize(displayW, displayH, aspect, maxLongEdge)
+            if (rect[2] <= 0 || rect[3] <= 0 || outW <= 0 || outH <= 0) {
+                return failure(
+                    "cropResize",
+                    "The recording (${displayW}x$displayH) is too small to crop.",
+                )
+            }
+            val durationUs = longOrNull(srcFormat, MediaFormat.KEY_DURATION)
+                ?: (probeDurationMs(context, uri)?.times(1000) ?: 0L)
+            val frameRate = (intOrNull(srcFormat, MediaFormat.KEY_FRAME_RATE) ?: 30)
+                .coerceIn(1, 60)
+            val bitRate = estimateBitRate(
+                sourceBitRate = intOrNull(srcFormat, MediaFormat.KEY_BIT_RATE),
+                cropPixels = rect[2].toLong() * rect[3].toLong(),
+                outW = outW, outH = outH, frameRate = frameRate,
+            )
+
+            val audioEx = if (audioIndices.isEmpty()) null else {
+                MediaExtractor().apply { setDataSource(context, uri, null) }
+                    .also { ex ->
+                        audioExtractor = ex
+                        audioIndices.forEach { ex.selectTrack(it) }
+                    }
+            }
+            val audioFormats = audioIndices.associateWith { videoEx.getTrackFormat(it) }
+
+            // Common A/V rebase point: the earliest first-sample time, so
+            // output timestamps start near zero with sync preserved.
+            val firstVideoUs = videoEx.sampleTime
+            val firstAudioUs = audioEx?.sampleTime ?: -1L
+            val baseUs = listOf(firstVideoUs, firstAudioUs)
+                .filter { it >= 0 }.minOrNull() ?: 0L
+
+            val pending = insertPendingVideo(
+                context, sanitizeOutName(outName, "recording_crop.mp4"))
+                ?: return failure(
+                    "cropResize", "Could not create the output in Movies/ScreenRecorder.")
+            pendingUri = pending
+            val pfdLocal = context.contentResolver.openFileDescriptor(pending, "w")
+                ?: return failure("cropResize", "Could not open the output file for writing.")
+            pfd = pfdLocal
+            val muxerLocal = MediaMuxer(
+                pfdLocal.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            muxer = muxerLocal
+            muxerLocal.setOrientationHint(0) // rotation already baked in
+
+            val encoderLocal = MediaCodec.createEncoderByType(MIME_AVC)
+            encoder = encoderLocal
+            val encoderFormat = MediaFormat.createVideoFormat(MIME_AVC, outW, outH).apply {
+                setInteger(
+                    MediaFormat.KEY_COLOR_FORMAT,
+                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
+                )
+                setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
+                setInteger(MediaFormat.KEY_FRAME_RATE, frameRate)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+            }
+            encoderLocal.configure(
+                encoderFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            val encoderSurfaceLocal = encoderLocal.createInputSurface()
+            encoderSurface = encoderSurfaceLocal
+            encoderLocal.start()
+
+            // EGL context is made current on this (calling) thread; the
+            // decoder renders into the renderer's SurfaceTexture.
+            val glLocal = GlCropRenderer(
+                encoderSurface = encoderSurfaceLocal,
+                outW = outW, outH = outH,
+                srcW = srcW, srcH = srcH,
+                texCoords = texCoordsForCrop(rect, displayW, displayH, rotation),
+            )
+            gl = glLocal
+            glLocal.prepare()
+
+            val decoderLocal = MediaCodec.createDecoderByType(srcMime)
+            decoder = decoderLocal
+            decoderLocal.configure(decoderFormat(srcFormat, srcMime, srcW, srcH),
+                glLocal.decoderSurface, null, 0)
+            decoderLocal.start()
+
+            // ---- Transcode loop state ----
+            var encoderDone = false
+            var videoMuxTrack = -1
+            val audioMuxTracks = HashMap<Int, Int>()
+            var lastVideoWrittenUs = -1L
+            val lastAudioWrittenUs = HashMap<Int, Long>()
+            var audioDone = audioEx == null
+            val audioBuffer = ByteBuffer.allocate(
+                audioMaxInputSize.coerceIn(64 * 1024, 16 * 1024 * 1024))
+            val audioInfo = MediaCodec.BufferInfo()
+            var framesRendered = 0
+            var lastReported = -1f
+            val progressSpanUs = (durationUs - baseUs).coerceAtLeast(1)
+
+            /**
+             * Drain encoded output into the muxer. The muxer starts here,
+             * on the encoder's format-changed event (the first moment the
+             * video format, including csd, is known): audio tracks are
+             * added at the same time, before start, as MediaMuxer requires.
+             * Audio samples are not read until then — the audio extractor
+             * simply holds its position, so nothing is lost.
+             */
+            fun drainEncoder(firstTimeoutUs: Long) {
+                var timeoutUs = firstTimeoutUs
+                val info = MediaCodec.BufferInfo()
+                while (!encoderDone) {
+                    val index = encoderLocal.dequeueOutputBuffer(info, timeoutUs)
+                    timeoutUs = 0
+                    when {
+                        index == MediaCodec.INFO_TRY_AGAIN_LATER -> return
+                        index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            check(!muxerStarted) { "Encoder format changed twice." }
+                            videoMuxTrack = muxerLocal.addTrack(encoderLocal.outputFormat)
+                            for ((extractorIndex, format) in audioFormats) {
+                                audioMuxTracks[extractorIndex] = muxerLocal.addTrack(format)
+                            }
+                            muxerLocal.start()
+                            muxerStarted = true
+                        }
+                        index >= 0 -> {
+                            val isEos = info.flags and
+                                MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
+                            val isConfig = info.flags and
+                                MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
+                            if (info.size > 0 && !isConfig) {
+                                check(muxerStarted) {
+                                    "Encoder produced data before its format."
+                                }
+                                val buffer = encoderLocal.getOutputBuffer(index)
+                                    ?: throw IllegalStateException(
+                                        "Encoder output buffer was null.")
+                                buffer.position(info.offset)
+                                buffer.limit(info.offset + info.size)
+                                // MediaMuxer needs strictly increasing PTS
+                                // per track; surface encoders normally
+                                // honour the presentation times we set, so
+                                // this only nudges pathological duplicates.
+                                if (info.presentationTimeUs <= lastVideoWrittenUs) {
+                                    info.presentationTimeUs = lastVideoWrittenUs + 1
+                                }
+                                muxerLocal.writeSampleData(videoMuxTrack, buffer, info)
+                                lastVideoWrittenUs = info.presentationTimeUs
+                            }
+                            // Codec-config output is skipped: csd already
+                            // travelled with addTrack's format.
+                            encoderLocal.releaseOutputBuffer(index, false)
+                            if (isEos) encoderDone = true
+                        }
+                        else -> return // deprecated buffers-changed etc.
+                    }
+                }
+            }
+
+            /**
+             * Sample-copy audio with rebased PTS up to [upToRebasedUs]
+             * (the latest rendered video PTS), keeping the muxed file
+             * roughly interleaved. Long.MAX_VALUE flushes to end of stream.
+             */
+            fun pumpAudio(upToRebasedUs: Long) {
+                if (!muxerStarted || audioEx == null || audioDone) return
+                while (true) {
+                    if (cancelled(isCancelled)) throw TranscodeCancelledException()
+                    val sampleUs = audioEx.sampleTime
+                    if (sampleUs < 0) {
+                        audioDone = true
+                        return
+                    }
+                    val rebasedUs = (sampleUs - baseUs).coerceAtLeast(0)
+                    if (rebasedUs > upToRebasedUs) return
+                    val muxTrack = audioMuxTracks[audioEx.sampleTrackIndex]
+                    if (muxTrack != null) {
+                        audioBuffer.clear()
+                        val size = audioEx.readSampleData(audioBuffer, 0)
+                        if (size > 0 && rebasedUs > (lastAudioWrittenUs[muxTrack] ?: -1L)) {
+                            audioInfo.offset = 0
+                            audioInfo.size = size
+                            audioInfo.presentationTimeUs = rebasedUs
+                            audioInfo.flags = if (
+                                audioEx.sampleFlags and
+                                    MediaExtractor.SAMPLE_FLAG_SYNC != 0
+                            ) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                            muxerLocal.writeSampleData(muxTrack, audioBuffer, audioInfo)
+                            lastAudioWrittenUs[muxTrack] = rebasedUs
+                        }
+                    }
+                    if (!audioEx.advance()) {
+                        audioDone = true
+                        return
+                    }
+                }
+            }
+
+            var inputDone = false
+            var decoderDone = false
+            val decoderInfo = MediaCodec.BufferInfo()
+            while (!encoderDone) {
+                if (cancelled(isCancelled)) throw TranscodeCancelledException()
+                // Keep the encoder drained so its input surface queue
+                // cannot fill up and block eglSwapBuffers below.
+                drainEncoder(0)
+
+                if (!inputDone) {
+                    val inputIndex = decoderLocal.dequeueInputBuffer(DEQUEUE_TIMEOUT_US)
+                    if (inputIndex >= 0) {
+                        val inputBuffer = decoderLocal.getInputBuffer(inputIndex)
+                            ?: throw IllegalStateException("Decoder input buffer was null.")
+                        inputBuffer.clear()
+                        val size = videoEx.readSampleData(inputBuffer, 0)
+                        if (size < 0) {
+                            decoderLocal.queueInputBuffer(
+                                inputIndex, 0, 0, 0,
+                                MediaCodec.BUFFER_FLAG_END_OF_STREAM,
+                            )
+                            inputDone = true
+                        } else {
+                            decoderLocal.queueInputBuffer(
+                                inputIndex, 0, size,
+                                videoEx.sampleTime.coerceAtLeast(0), 0,
+                            )
+                            videoEx.advance()
+                        }
+                    }
+                }
+
+                if (!decoderDone) {
+                    val outputIndex =
+                        decoderLocal.dequeueOutputBuffer(decoderInfo, DEQUEUE_TIMEOUT_US)
+                    if (outputIndex >= 0) {
+                        val isEos = decoderInfo.flags and
+                            MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
+                        val render = decoderInfo.size > 0
+                        val ptsUs = decoderInfo.presentationTimeUs
+                        // Pace the decoder one frame at a time: releasing
+                        // the next frame before consuming this one would
+                        // let SurfaceTexture drop it (it keeps only the
+                        // most recent image).
+                        if (render) glLocal.resetFrameFlag()
+                        decoderLocal.releaseOutputBuffer(outputIndex, render)
+                        if (render) {
+                            glLocal.awaitFrame { cancelled(isCancelled) }
+                            val rebasedUs = (ptsUs - baseUs).coerceAtLeast(0)
+                            glLocal.drawFrame(presentationTimeNs = rebasedUs * 1000)
+                            framesRendered++
+                            drainEncoder(0)
+                            pumpAudio(rebasedUs)
+                            if (durationUs > 0) {
+                                val progress =
+                                    (rebasedUs.toFloat() / progressSpanUs)
+                                        .coerceIn(0f, 1f)
+                                if (progress - lastReported >= 0.01f) {
+                                    lastReported = progress
+                                    reportProgress(onProgress, progress)
+                                }
+                            }
+                        }
+                        if (isEos) {
+                            decoderDone = true
+                            encoderLocal.signalEndOfInputStream()
+                        }
+                    }
+                    // INFO_OUTPUT_FORMAT_CHANGED / TRY_AGAIN_LATER: the GL
+                    // crop uses source dimensions, nothing to do.
+                } else {
+                    // Decoder finished; wait for the encoder's EOS output.
+                    drainEncoder(DEQUEUE_TIMEOUT_US)
+                }
+            }
+            // Any audio past the last video frame (or all of it, if the
+            // video was shorter) still belongs in the file.
+            pumpAudio(Long.MAX_VALUE)
+
+            if (framesRendered == 0) {
+                return failure("cropResize", "No video frames could be decoded.")
+            }
+            muxerLocal.stop()
+            muxerStarted = false
+
+            publish(context, pending)
+            completed = true
+            reportProgress(onProgress, 1f)
+            Result.success(pending)
+        } catch (e: TranscodeCancelledException) {
+            Result.failure(IllegalStateException(e.message))
+        } catch (t: Throwable) {
+            failure(
+                "cropResize",
+                "Crop/resize failed: ${t.message ?: t.javaClass.simpleName}",
+                t,
+            )
+        } finally {
+            // Reverse dependency order: codecs, then GL (which wraps the
+            // encoder surface), then the surface, muxer and extractors.
+            try { decoder?.stop() } catch (_: Throwable) {}
+            try { decoder?.release() } catch (_: Throwable) {}
+            try { encoder?.stop() } catch (_: Throwable) {}
+            try { encoder?.release() } catch (_: Throwable) {}
+            try { gl?.release() } catch (_: Throwable) {}
+            try { encoderSurface?.release() } catch (_: Throwable) {}
+            if (muxerStarted) {
+                try { muxer?.stop() } catch (_: Throwable) {
+                    // Already failing; the pending entry is deleted below.
+                }
+            }
+            try { muxer?.release() } catch (_: Throwable) {}
+            try { pfd?.close() } catch (_: Throwable) {}
+            try { videoExtractor?.release() } catch (_: Throwable) {}
+            try { audioExtractor?.release() } catch (_: Throwable) {}
+            if (!completed) pendingUri?.let { deleteQuietly(context, it) }
+        }
+    }
+
+    /**
+     * Concatenate the [keepRanges] of one recording into [outName] by
+     * sample copy (no re-encode; same codec, rotation metadata kept).
+     *
+     * [keepRanges] are **milliseconds**, inclusive at both ends
+     * (e.g. `0L..5_000L`). They are clamped to the recording, sorted, and
+     * overlapping/adjacent ranges merged; empty or inverted ranges are
+     * dropped. Fails when nothing usable remains.
+     *
+     * Each range is copied with a fresh extractor seeked to the sync
+     * frame at or before its start (see the class KDoc for the keyframe
+     * caveat), and timestamps are rebased so ranges play back-to-back
+     * with no gap and no overlap: a range occupies its nominal span
+     * (requested end minus actual keyframe start, so a static last frame
+     * still displays for its full duration), extended by 1 us when the
+     * previous range's last sample would otherwise collide with the next
+     * range's first. A range that yields no samples is skipped without
+     * leaving a gap.
+     */
+    fun silenceTrim(
+        context: Context,
+        uri: Uri,
+        keepRanges: List<LongRange>,
+        outName: String,
+        onProgress: (Float) -> Unit = {},
+        isCancelled: () -> Boolean = { false },
+    ): Result<Uri> {
+        var probeExtractor: MediaExtractor? = null
+        var muxer: MediaMuxer? = null
+        var pfd: ParcelFileDescriptor? = null
+        var pendingUri: Uri? = null
+        var muxerStarted = false
+        var completed = false
+        return try {
+            reportProgress(onProgress, 0f)
+            if (cancelled(isCancelled)) throw TranscodeCancelledException()
+
+            val probeEx = MediaExtractor().apply { setDataSource(context, uri, null) }
+            probeExtractor = probeEx
+            val trackIndices = mutableListOf<Int>()
+            var maxInputSize = 1024 * 1024
+            var trackDurationUs = 0L
+            for (i in 0 until probeEx.trackCount) {
+                val format = probeEx.getTrackFormat(i)
+                val mime = format.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("video/") || mime.startsWith("audio/")) {
+                    trackIndices += i
+                    intOrNull(format, MediaFormat.KEY_MAX_INPUT_SIZE)?.let {
+                        maxInputSize = maxOf(maxInputSize, it)
+                    }
+                    longOrNull(format, MediaFormat.KEY_DURATION)?.let {
+                        trackDurationUs = maxOf(trackDurationUs, it)
+                    }
+                }
+            }
+            if (trackIndices.isEmpty()) {
+                return failure("silenceTrim", "The recording has no audio or video track.")
+            }
+            val durationMs = probeDurationMs(context, uri)
+                ?: (trackDurationUs / 1000).takeIf { it > 0 }
+                ?: return failure("silenceTrim", "Could not read the recording's duration.")
+            val ranges = normalizeKeepRanges(keepRanges, durationMs)
+            if (ranges.isEmpty()) {
+                return failure(
+                    "silenceTrim",
+                    "No usable keep-ranges: every range was empty or outside the recording.",
+                )
+            }
+            val rotation = probeRotation(context, uri)
+
+            val pending = insertPendingVideo(
+                context, sanitizeOutName(outName, "recording_trimmed.mp4"))
+                ?: return failure(
+                    "silenceTrim", "Could not create the output in Movies/ScreenRecorder.")
+            pendingUri = pending
+            val pfdLocal = context.contentResolver.openFileDescriptor(pending, "w")
+                ?: return failure("silenceTrim", "Could not open the output file for writing.")
+            pfd = pfdLocal
+            val muxerLocal = MediaMuxer(
+                pfdLocal.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            muxer = muxerLocal
+
+            // Muxer formats (and their csd) come from the source file, so
+            // every segment's samples fit them by construction.
+            val trackMap = HashMap<Int, Int>()
+            for (i in trackIndices) {
+                trackMap[i] = muxerLocal.addTrack(probeEx.getTrackFormat(i))
+            }
+            if (rotation != 0) muxerLocal.setOrientationHint(rotation)
+            // Formats are copied into the muxer; the probe is done.
+            try { probeEx.release() } catch (_: Throwable) {}
+            probeExtractor = null
+
+            muxerLocal.start()
+            muxerStarted = true
+
+            val buffer = ByteBuffer.allocate(
+                maxInputSize.coerceIn(64 * 1024, 16 * 1024 * 1024))
+            val info = MediaCodec.BufferInfo()
+            val lastWrittenUs = HashMap<Int, Long>()
+            var lastWrittenOverallUs = -1L
+            var outputOffsetUs = 0L
+            var totalWritten = 0
+            val totalKeptMs = ranges.sumOf { it.last - it.first }.coerceAtLeast(1)
+            var completedKeptMs = 0L
+            var lastReported = -1f
+
+            for (range in ranges) {
+                if (cancelled(isCancelled)) throw TranscodeCancelledException()
+                val startUs = range.first * 1000
+                val endUs = range.last * 1000
+                var segmentWritten = 0
+                var segmentSpanUs: Long
+                var extractor: MediaExtractor? = null
+                try {
+                    val ex = MediaExtractor().apply { setDataSource(context, uri, null) }
+                    extractor = ex
+                    trackIndices.forEach { ex.selectTrack(it) }
+                    if (startUs > 0) {
+                        // Land on the sync sample at/before the requested
+                        // start; copying from a non-sync frame would not
+                        // decode. Audio is kept from the same point.
+                        ex.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                    }
+                    val firstSampleUs = ex.sampleTime
+                    val actualStartUs = when {
+                        firstSampleUs < 0 -> startUs
+                        startUs > 0 -> minOf(startUs, firstSampleUs)
+                        else -> minOf(0L, firstSampleUs)
+                    }
+                    segmentSpanUs = (endUs - actualStartUs).coerceAtLeast(0)
+
+                    while (true) {
+                        if (cancelled(isCancelled)) throw TranscodeCancelledException()
+                        val sampleUs = ex.sampleTime
+                        if (sampleUs < 0) break // end of stream
+                        // Samples are roughly chronological across tracks;
+                        // allow slack so a track running ahead does not
+                        // cut off another still inside the range.
+                        if (sampleUs > endUs + 2_000_000) break
+
+                        val muxTrack = trackMap[ex.sampleTrackIndex]
+                        if (muxTrack != null && sampleUs in actualStartUs..endUs) {
+                            buffer.clear()
+                            val size = ex.readSampleData(buffer, 0)
+                            if (size > 0) {
+                                val ptsUs = outputOffsetUs + (sampleUs - actualStartUs)
+                                // Strictly increasing per track, or the
+                                // muxer throws; duplicates are dropped.
+                                if (ptsUs > (lastWrittenUs[muxTrack] ?: -1L)) {
+                                    info.offset = 0
+                                    info.size = size
+                                    info.presentationTimeUs = ptsUs
+                                    info.flags = if (
+                                        ex.sampleFlags and
+                                            MediaExtractor.SAMPLE_FLAG_SYNC != 0
+                                    ) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                                    muxerLocal.writeSampleData(muxTrack, buffer, info)
+                                    lastWrittenUs[muxTrack] = ptsUs
+                                    lastWrittenOverallUs =
+                                        maxOf(lastWrittenOverallUs, ptsUs)
+                                    segmentWritten++
+                                }
+                            }
+                        }
+                        val withinMs = ((sampleUs - startUs) / 1000)
+                            .coerceIn(0, range.last - range.first)
+                        val progress = ((completedKeptMs + withinMs).toFloat() /
+                            totalKeptMs).coerceIn(0f, 1f)
+                        if (progress - lastReported >= 0.01f) {
+                            lastReported = progress
+                            reportProgress(onProgress, progress)
+                        }
+                        if (!ex.advance()) break
+                    }
+                } finally {
+                    try { extractor?.release() } catch (_: Throwable) {}
+                }
+
+                if (segmentWritten > 0) {
+                    totalWritten += segmentWritten
+                    // Next range starts after this one's nominal span, but
+                    // never at or before the last written sample (a sample
+                    // exactly at the range end would otherwise collide
+                    // with the next range's keyframe and get dropped).
+                    outputOffsetUs = maxOf(
+                        outputOffsetUs + segmentSpanUs,
+                        lastWrittenOverallUs + 1,
+                    )
+                }
+                completedKeptMs += range.last - range.first
+            }
+
+            if (totalWritten == 0) {
+                return failure(
+                    "silenceTrim",
+                    "No samples fell inside the keep-ranges; nothing was exported.",
+                )
+            }
+            muxerLocal.stop()
+            muxerStarted = false
+
+            publish(context, pending)
+            completed = true
+            reportProgress(onProgress, 1f)
+            Result.success(pending)
+        } catch (e: TranscodeCancelledException) {
+            Result.failure(IllegalStateException(e.message))
+        } catch (t: Throwable) {
+            failure(
+                "silenceTrim",
+                "Silence trim failed: ${t.message ?: t.javaClass.simpleName}",
+                t,
+            )
+        } finally {
+            if (muxerStarted) {
+                try { muxer?.stop() } catch (_: Throwable) {
+                    // Already failing; the pending entry is deleted below.
+                }
+            }
+            try { muxer?.release() } catch (_: Throwable) {}
+            try { pfd?.close() } catch (_: Throwable) {}
+            try { probeExtractor?.release() } catch (_: Throwable) {}
+            if (!completed) pendingUri?.let { deleteQuietly(context, it) }
+        }
+    }
+
+    // ---- Pure helpers ----
+
+    /**
+     * Clamp [keepRanges] (ms, inclusive) into `[0, durationMs]`, drop
+     * empty/inverted ones, sort, and merge overlapping or adjacent
+     * ranges. A range whose clamped end equals its start is zero-length
+     * and dropped, so a surviving range always spans at least 1 ms.
+     */
+    private fun normalizeKeepRanges(
+        keepRanges: List<LongRange>,
+        durationMs: Long,
+    ): List<LongRange> {
+        if (durationMs <= 0) return emptyList()
+        val clamped = keepRanges.mapNotNull { range ->
+            val first = range.first.coerceIn(0, durationMs)
+            val last = range.last.coerceIn(0, durationMs)
+            if (last > first) first..last else null
+        }.sortedBy { it.first }
+        val merged = mutableListOf<LongRange>()
+        for (range in clamped) {
+            val previous = merged.lastOrNull()
+            if (previous != null && range.first <= previous.last + 1) {
+                merged[merged.lastIndex] =
+                    previous.first..maxOf(previous.last, range.last)
+            } else {
+                merged += range
+            }
+        }
+        return merged
+    }
+
+    /**
+     * Texture coordinates (u, v) for the four quad corners in triangle
+     * strip order (bottom-left, bottom-right, top-left, top-right) that
+     * sample exactly [rect] (display space) out of the stored frame.
+     *
+     * Display point (dx, dy) (normalized, y down) maps to stored point
+     * (sx, sy) by inverting the clockwise rotation metadata, and the GL
+     * texture coordinate is (sx, 1 - sy) — the same convention FrameTee's
+     * fixed coordinates use, before the SurfaceTexture transform matrix
+     * is applied in the shader.
+     */
+    private fun texCoordsForCrop(
+        rect: IntArray,
+        displayW: Int,
+        displayH: Int,
+        rotation: Int,
+    ): FloatArray {
+        val left = rect[0].toFloat() / displayW
+        val right = (rect[0] + rect[2]).toFloat() / displayW
+        val top = rect[1].toFloat() / displayH
+        val bottom = (rect[1] + rect[3]).toFloat() / displayH
+        val corners = arrayOf(
+            left to bottom, right to bottom, // bottom-left, bottom-right
+            left to top, right to top,       // top-left, top-right
+        )
+        val coords = FloatArray(8)
+        corners.forEachIndexed { index, (dx, dy) ->
+            val (sx, sy) = when (rotation) {
+                90 -> dy to (1f - dx)
+                180 -> (1f - dx) to (1f - dy)
+                270 -> (1f - dy) to dx
+                else -> dx to dy
+            }
+            coords[index * 2] = sx
+            coords[index * 2 + 1] = 1f - sy
+        }
+        return coords
+    }
+
+    /**
+     * Output bitrate: the source bitrate scaled by the output/crop pixel
+     * ratio when known (same bits per pixel as the original), else a
+     * 0.15 bits-per-pixel-per-frame estimate. Clamped to a sane H.264
+     * range for screen content.
+     */
+    private fun estimateBitRate(
+        sourceBitRate: Int?,
+        cropPixels: Long,
+        outW: Int,
+        outH: Int,
+        frameRate: Int,
+    ): Int {
+        val outPixels = outW.toLong() * outH.toLong()
+        val estimated = if (sourceBitRate != null && sourceBitRate > 0 &&
+            cropPixels > 0
+        ) {
+            sourceBitRate.toDouble() * outPixels.toDouble() / cropPixels.toDouble()
+        } else {
+            outPixels.toDouble() * frameRate * 0.15
+        }
+        return estimated.roundToInt().coerceIn(400_000, 40_000_000)
+    }
+
+    /**
+     * Decoder format rebuilt from the source track: codec-specific data
+     * and color metadata are copied, but rotation is deliberately left
+     * out so the decoder cannot apply it on top of the GL rotation.
+     */
+    private fun decoderFormat(
+        srcFormat: MediaFormat,
+        mime: String,
+        srcW: Int,
+        srcH: Int,
+    ): MediaFormat {
+        val format = MediaFormat.createVideoFormat(mime, srcW, srcH)
+        for (key in listOf("csd-0", "csd-1", "csd-2", MediaFormat.KEY_HDR_STATIC_INFO)) {
+            if (srcFormat.containsKey(key)) {
+                try {
+                    srcFormat.getByteBuffer(key)?.let { format.setByteBuffer(key, it.duplicate()) }
+                } catch (_: Throwable) {
+                    // A malformed optional buffer must not block decoding;
+                    // csd problems will surface at configure time instead.
+                }
+            }
+        }
+        for (key in listOf(
+            MediaFormat.KEY_MAX_INPUT_SIZE,
+            MediaFormat.KEY_COLOR_STANDARD,
+            MediaFormat.KEY_COLOR_RANGE,
+            MediaFormat.KEY_COLOR_TRANSFER,
+        )) {
+            intOrNull(srcFormat, key)?.let { format.setInteger(key, it) }
+        }
+        return format
+    }
+
+    private fun intOrNull(format: MediaFormat, key: String): Int? = try {
+        if (format.containsKey(key)) format.getInteger(key) else null
+    } catch (_: Throwable) {
+        null // e.g. frame rate stored as float by some muxers
+    }
+
+    private fun longOrNull(format: MediaFormat, key: String): Long? = try {
+        if (format.containsKey(key)) format.getLong(key) else null
+    } catch (_: Throwable) {
+        null
+    }
+
+    /** Strip path separators, ensure ".mp4", fall back when blank. */
+    private fun sanitizeOutName(outName: String, fallback: String): String {
+        val cleaned = outName.trim()
+            .replace('/', '_').replace('\\', '_')
+            .trim()
+        if (cleaned.isBlank() || cleaned.equals(".mp4", ignoreCase = true)) {
+            return fallback
+        }
+        return if (cleaned.endsWith(".mp4", ignoreCase = true)) cleaned
+        else "$cleaned.mp4"
+    }
+
+    // ---- Probing / MediaStore helpers (duplicated from VideoEditorPro) ----
+
+    private fun insertPendingVideo(context: Context, outputName: String): Uri? {
+        val values = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, outputName)
+            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            put(MediaStore.Video.Media.RELATIVE_PATH, VideoEditor.VIDEO_RELATIVE_PATH)
+            put(MediaStore.Video.Media.IS_PENDING, 1)
+        }
+        return context.contentResolver.insert(
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+    }
+
+    private fun probeDurationMs(context: Context, srcUri: Uri): Long? {
+        var retriever: MediaMetadataRetriever? = null
+        return try {
+            val retrieverLocal =
+                MediaMetadataRetriever().apply { setDataSource(context, srcUri) }
+            retriever = retrieverLocal
+            retrieverLocal.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull()?.takeIf { it > 0 }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            try { retriever?.release() } catch (_: Throwable) {}
+        }
+    }
+
+    private fun probeRotation(context: Context, srcUri: Uri): Int {
+        var retriever: MediaMetadataRetriever? = null
+        return try {
+            val retrieverLocal =
+                MediaMetadataRetriever().apply { setDataSource(context, srcUri) }
+            retriever = retrieverLocal
+            retrieverLocal.extractMetadata(
+                MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
+                ?.toIntOrNull()?.let { VideoEditor.normalizedRotation(it) } ?: 0
+        } catch (_: Throwable) {
+            0
+        } finally {
+            try { retriever?.release() } catch (_: Throwable) {}
+        }
+    }
+
+    private fun publish(context: Context, uri: Uri) {
+        val values = ContentValues().apply {
+            put(MediaStore.Video.Media.IS_PENDING, 0)
+        }
+        context.contentResolver.update(uri, values, null, null)
+    }
+
+    private fun deleteQuietly(context: Context, uri: Uri) {
+        try {
+            context.contentResolver.delete(uri, null, null)
+        } catch (_: Throwable) {
+            // A leftover pending entry is invisible to other apps.
+        }
+    }
+
+    private fun reportProgress(onProgress: (Float) -> Unit, value: Float) {
+        try {
+            onProgress(value.coerceIn(0f, 1f))
+        } catch (_: Throwable) {
+            // A broken progress callback must not fail the export.
+        }
+    }
+
+    private fun cancelled(isCancelled: () -> Boolean): Boolean = try {
+        isCancelled()
+    } catch (_: Throwable) {
+        false
+    }
+
+    /** Log via [CrashLog] and wrap as [Result.failure]; never throws. */
+    private fun <T> failure(
+        where: String,
+        message: String,
+        cause: Throwable? = null,
+    ): Result<T> {
+        val error = IllegalStateException(message, cause)
+        CrashLog.logError("Transcode.$where", error)
+        return Result.failure(error)
+    }
+}
+
+/**
+ * EGL/OpenGL bridge between decoder and encoder for [Transcode.cropResize]:
+ * the decoder renders into [decoderSurface] (a [SurfaceTexture] over an
+ * external OES texture, same shaders as FrameTee), and each frame is drawn
+ * as a full-screen quad whose texture coordinates select the crop
+ * rectangle, onto the encoder's input surface.
+ *
+ * Threading: [prepare], [drawFrame] and [release] must run on the thread
+ * that owns the transcode loop (the EGL context is made current there).
+ * Frame-available callbacks arrive on a dedicated [HandlerThread] — the
+ * calling thread has no Looper — and only set a flag the loop waits on in
+ * [awaitFrame]; `updateTexImage` itself happens on the GL thread.
+ */
+private class GlCropRenderer(
+    private val encoderSurface: Surface,
+    private val outW: Int,
+    private val outH: Int,
+    private val srcW: Int,
+    private val srcH: Int,
+    texCoords: FloatArray,
+) {
+    private var eglDisplay: EGLDisplay? = null
+    private var eglContext: EGLContext? = null
+    private var eglSurface: EGLSurface? = null
+    private var program = 0
+    private var textureId = 0
+    private var surfaceTexture: SurfaceTexture? = null
+    private var callbackThread: HandlerThread? = null
+
+    /** Surface to hand to the decoder's `configure`. Valid after [prepare]. */
+    var decoderSurface: Surface? = null
+        private set
+
+    private val frameLock = Object()
+    @Volatile private var frameAvailable = false
+
+    private val quadCoords: FloatBuffer = floatBuffer(QUAD)
+    private val texCoordBuffer: FloatBuffer = floatBuffer(texCoords)
+
+    /** Create EGL context/surface, program, texture and decoder surface. */
+    fun prepare() {
+        val display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+        check(display != EGL14.EGL_NO_DISPLAY) { "No EGL display." }
+        eglDisplay = display
+        val version = IntArray(2)
+        check(EGL14.eglInitialize(display, version, 0, version, 1)) {
+            "eglInitialize failed."
+        }
+        val config = chooseConfig(display)
+        val contextAttribs =
+            intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
+        val context = EGL14.eglCreateContext(
+            display, config, EGL14.EGL_NO_CONTEXT, contextAttribs, 0)
+        check(context != EGL14.EGL_NO_CONTEXT) { "eglCreateContext failed." }
+        eglContext = context
+        val surface = EGL14.eglCreateWindowSurface(
+            display, config, encoderSurface, intArrayOf(EGL14.EGL_NONE), 0)
+        check(surface != EGL14.EGL_NO_SURFACE) { "eglCreateWindowSurface failed." }
+        eglSurface = surface
+        check(EGL14.eglMakeCurrent(display, surface, surface, context)) {
+            "eglMakeCurrent failed."
+        }
+
+        program = buildProgram()
+        textureId = createExternalTexture()
+        val thread = HandlerThread("leklaro-transcode-frames").apply { start() }
+        callbackThread = thread
+        val st = SurfaceTexture(textureId).apply {
+            setDefaultBufferSize(srcW, srcH)
+            setOnFrameAvailableListener(
+                {
+                    synchronized(frameLock) {
+                        frameAvailable = true
+                        frameLock.notifyAll()
+                    }
+                },
+                Handler(thread.looper),
+            )
+        }
+        surfaceTexture = st
+        decoderSurface = Surface(st)
+    }
+
+    /** Clear the frame flag before releasing a decoder frame to render. */
+    fun resetFrameFlag() {
+        synchronized(frameLock) { frameAvailable = false }
+    }
+
+    /**
+     * Wait until the released decoder frame lands in the SurfaceTexture.
+     * Throws [TranscodeCancelledException] on cancellation, or
+     * IllegalStateException after [FRAME_WAIT_TIMEOUT_MS] so a wedged
+     * decoder fails the export instead of hanging it forever.
+     */
+    fun awaitFrame(isCancelled: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + FRAME_WAIT_TIMEOUT_MS
+        synchronized(frameLock) {
+            while (!frameAvailable) {
+                if (isCancelled()) throw TranscodeCancelledException()
+                val remaining = deadline - System.currentTimeMillis()
+                if (remaining <= 0) {
+                    throw IllegalStateException(
+                        "Decoder frame did not arrive within " +
+                            "${FRAME_WAIT_TIMEOUT_MS} ms.")
+                }
+                frameLock.wait(minOf(remaining, 100))
+            }
+            frameAvailable = false
+        }
+    }
+
+    /**
+     * Consume the pending decoder frame, draw the crop quad, stamp it
+     * with [presentationTimeNs] (the encoder turns this into the output
+     * PTS) and swap it into the encoder.
+     */
+    fun drawFrame(presentationTimeNs: Long) {
+        val display = eglDisplay ?: throw IllegalStateException("GL not prepared.")
+        val surface = eglSurface ?: throw IllegalStateException("GL not prepared.")
+        val st = surfaceTexture ?: throw IllegalStateException("GL not prepared.")
+        st.updateTexImage()
+        val transform = FloatArray(16)
+        st.getTransformMatrix(transform)
+
+        GLES20.glViewport(0, 0, outW, outH)
+        GLES20.glClearColor(0f, 0f, 0f, 1f)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        GLES20.glUseProgram(program)
+        val posLoc = GLES20.glGetAttribLocation(program, "aPosition")
+        val texLoc = GLES20.glGetAttribLocation(program, "aTexCoord")
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "uTexture"), 0)
+        GLES20.glUniformMatrix4fv(
+            GLES20.glGetUniformLocation(program, "uTexMatrix"), 1, false, transform, 0)
+        GLES20.glEnableVertexAttribArray(posLoc)
+        GLES20.glVertexAttribPointer(posLoc, 2, GLES20.GL_FLOAT, false, 0, quadCoords)
+        GLES20.glEnableVertexAttribArray(texLoc)
+        GLES20.glVertexAttribPointer(
+            texLoc, 2, GLES20.GL_FLOAT, false, 0, texCoordBuffer)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        GLES20.glDisableVertexAttribArray(posLoc)
+        GLES20.glDisableVertexAttribArray(texLoc)
+
+        EGLExt.eglPresentationTimeANDROID(display, surface, presentationTimeNs)
+        check(EGL14.eglSwapBuffers(display, surface)) {
+            "eglSwapBuffers failed: 0x" + Integer.toHexString(EGL14.eglGetError())
+        }
+    }
+
+    /** Release everything [prepare] created; safe after partial failure. */
+    fun release() {
+        try { decoderSurface?.release() } catch (_: Throwable) {}
+        decoderSurface = null
+        try { surfaceTexture?.release() } catch (_: Throwable) {}
+        surfaceTexture = null
+        try { callbackThread?.quitSafely() } catch (_: Throwable) {}
+        callbackThread = null
+        val display = eglDisplay
+        if (display != null) {
+            try {
+                EGL14.eglMakeCurrent(
+                    display, EGL14.EGL_NO_SURFACE,
+                    EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT,
+                )
+            } catch (_: Throwable) {}
+            eglSurface?.let {
+                try { EGL14.eglDestroySurface(display, it) } catch (_: Throwable) {}
+            }
+            eglContext?.let {
+                try { EGL14.eglDestroyContext(display, it) } catch (_: Throwable) {}
+            }
+            try { EGL14.eglTerminate(display) } catch (_: Throwable) {}
+        }
+        eglSurface = null
+        eglContext = null
+        eglDisplay = null
+    }
+
+    private fun chooseConfig(display: EGLDisplay): EGLConfig {
+        val attribs = intArrayOf(
+            EGL14.EGL_RED_SIZE, 8,
+            EGL14.EGL_GREEN_SIZE, 8,
+            EGL14.EGL_BLUE_SIZE, 8,
+            EGL14.EGL_ALPHA_SIZE, 8,
+            EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+            EGLExt.EGL_RECORDABLE_ANDROID, 1,
+            EGL14.EGL_NONE,
+        )
+        val configs = arrayOfNulls<EGLConfig>(1)
+        val numConfigs = IntArray(1)
+        check(
+            EGL14.eglChooseConfig(display, attribs, 0, configs, 0, 1, numConfigs, 0) &&
+                numConfigs[0] > 0
+        ) { "eglChooseConfig failed." }
+        return configs[0]!!
+    }
+
+    private fun createExternalTexture(): Int {
+        val ids = IntArray(1)
+        GLES20.glGenTextures(1, ids, 0)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, ids[0])
+        GLES20.glTexParameteri(
+            GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER,
+            GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(
+            GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER,
+            GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(
+            GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S,
+            GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(
+            GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T,
+            GLES20.GL_CLAMP_TO_EDGE)
+        return ids[0]
+    }
+
+    private fun buildProgram(): Int {
+        fun shader(type: Int, source: String): Int {
+            val id = GLES20.glCreateShader(type)
+            GLES20.glShaderSource(id, source)
+            GLES20.glCompileShader(id)
+            val status = IntArray(1)
+            GLES20.glGetShaderiv(id, GLES20.GL_COMPILE_STATUS, status, 0)
+            check(status[0] != 0) { "Shader compile: ${GLES20.glGetShaderInfoLog(id)}" }
+            return id
+        }
+        val id = GLES20.glCreateProgram()
+        GLES20.glAttachShader(id, shader(GLES20.GL_VERTEX_SHADER, VERTEX_SHADER))
+        GLES20.glAttachShader(id, shader(GLES20.GL_FRAGMENT_SHADER, FRAGMENT_SHADER))
+        GLES20.glLinkProgram(id)
+        val status = IntArray(1)
+        GLES20.glGetProgramiv(id, GLES20.GL_LINK_STATUS, status, 0)
+        check(status[0] != 0) { "Program link: ${GLES20.glGetProgramInfoLog(id)}" }
+        return id
+    }
+
+    private fun floatBuffer(values: FloatArray): FloatBuffer = ByteBuffer
+        .allocateDirect(values.size * 4).order(ByteOrder.nativeOrder())
+        .asFloatBuffer().apply { put(values); position(0) }
+
+    companion object {
+        private const val FRAME_WAIT_TIMEOUT_MS = 5_000L
+        private val QUAD = floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)
+        private const val VERTEX_SHADER = """
+            attribute vec4 aPosition;
+            attribute vec2 aTexCoord;
+            uniform mat4 uTexMatrix;
+            varying vec2 vTexCoord;
+            void main() {
+                gl_Position = aPosition;
+                vTexCoord = (uTexMatrix * vec4(aTexCoord, 0.0, 1.0)).xy;
+            }
+        """
+        private const val FRAGMENT_SHADER = """
+            #extension GL_OES_EGL_image_external : require
+            precision mediump float;
+            varying vec2 vTexCoord;
+            uniform samplerExternalOES uTexture;
+            void main() {
+                gl_FragColor = texture2D(uTexture, vTexCoord);
+            }
+        """
+    }
+}
+
+/** Internal control-flow signal for `isCancelled`; never escapes Transcode. */
+private class TranscodeCancelledException : Exception("Export cancelled.")

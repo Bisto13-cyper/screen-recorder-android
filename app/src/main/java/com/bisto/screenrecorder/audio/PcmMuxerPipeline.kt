@@ -53,6 +53,8 @@ class PcmMuxerPipeline(
     private val videoBitrate: Int,
     private val outputFd: FileDescriptor,
     private val onError: (String) -> Unit,
+    /** V4: mixed-audio RMS (0..1) about every 0.5 s, for chapters. */
+    private val onEnergy: ((Float) -> Unit)? = null,
 ) {
     companion object {
         private const val TAG = "PcmMuxerPipeline"
@@ -80,6 +82,7 @@ class PcmMuxerPipeline(
     private val paused = AtomicBoolean(false)
     @Volatile private var stopRequested = false
 
+    private var energyCounter = 0
     private var videoThread: Thread? = null
     private var audioThread: Thread? = null
 
@@ -410,6 +413,9 @@ class PcmMuxerPipeline(
                     micStereo != null -> scale(micStereo, settings.micGain)
                     internalStereo != null -> scale(internalStereo, settings.internalGain)
                     else -> ShortArray(CHUNK_FRAMES * CHANNELS) // silence keeps A/V in sync
+                }
+                if (onEnergy != null && (++energyCounter % 22 == 0)) {
+                    try { onEnergy(NativeCore.levelRmsSafe(mixed)) } catch (_: Throwable) {}
                 }
                 queueAudioInput(codec, if (outChannels == 1) downmixMono(mixed) else mixed)
                 drainAudioOutput(codec, endOfStream = false)

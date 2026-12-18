@@ -46,6 +46,14 @@ import com.bisto.screenrecorder.overlay.OverlayController
 import com.bisto.screenrecorder.overlay.WatermarkOverlay
 import com.bisto.screenrecorder.core.ShakeWatcher
 import com.bisto.screenrecorder.core.WatermarkPosition
+import com.bisto.screenrecorder.core.ChapterHeuristic
+import com.bisto.screenrecorder.core.EnergySample
+import com.bisto.screenrecorder.core.SmartMeta
+import com.bisto.screenrecorder.core.SmartStore
+import com.bisto.screenrecorder.core.SmartText
+import com.bisto.screenrecorder.core.TranscriptSegment
+import com.bisto.screenrecorder.overlay.CaptionOverlay
+import com.bisto.screenrecorder.speech.LiveCaptions
 import com.bisto.screenrecorder.video.FrameTee
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -105,6 +113,10 @@ class RecorderService : Service() {
         const val EXTRA_AUDIO_CHANNELS = "audioChannels"
         const val EXTRA_STOP_AFTER = "stopAfterMin"
         const val EXTRA_SHAKE = "shakeToStop"
+        const val EXTRA_CAPTIONS = "captions"
+        const val EXTRA_CAPTION_OVERLAY = "captionOverlay"
+        const val EXTRA_CAPTION_LANGUAGE = "captionLanguage"
+        const val EXTRA_SMART = "smartAnalysis"
 
         fun startIntent(
             context: Context,
@@ -137,6 +149,10 @@ class RecorderService : Service() {
             putExtra(EXTRA_AUDIO_CHANNELS, settings.audioChannels)
             putExtra(EXTRA_STOP_AFTER, settings.stopAfterMin)
             putExtra(EXTRA_SHAKE, settings.shakeToStop)
+            putExtra(EXTRA_CAPTIONS, settings.captionsEnabled)
+            putExtra(EXTRA_CAPTION_OVERLAY, settings.captionOverlay)
+            putExtra(EXTRA_CAPTION_LANGUAGE, settings.captionLanguage)
+            putExtra(EXTRA_SMART, settings.smartAnalysis)
         }
 
         fun actionIntent(context: Context, action: String): Intent =
@@ -154,6 +170,12 @@ class RecorderService : Service() {
     private var frameTee: FrameTee? = null
     private var watermark: WatermarkOverlay? = null
     private var shakeWatcher: ShakeWatcher? = null
+    private var liveCaptions: LiveCaptions? = null
+    private var captionOverlay: CaptionOverlay? = null
+    private val captionSegments =
+        java.util.Collections.synchronizedList(mutableListOf<TranscriptSegment>())
+    private val energySamples =
+        java.util.Collections.synchronizedList(mutableListOf<EnergySample>())
     private var wakeLock: PowerManager.WakeLock? = null
 
     private var outputUri: Uri? = null
@@ -267,6 +289,10 @@ class RecorderService : Service() {
             audioChannels = intent.getIntExtra(EXTRA_AUDIO_CHANNELS, 2),
             stopAfterMin = intent.getIntExtra(EXTRA_STOP_AFTER, 0),
             shakeToStop = intent.getBooleanExtra(EXTRA_SHAKE, false),
+            captionsEnabled = intent.getBooleanExtra(EXTRA_CAPTIONS, false),
+            captionOverlay = intent.getBooleanExtra(EXTRA_CAPTION_OVERLAY, true),
+            captionLanguage = intent.getStringExtra(EXTRA_CAPTION_LANGUAGE) ?: "",
+            smartAnalysis = intent.getBooleanExtra(EXTRA_SMART, true),
         )
         val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
         val resultData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -413,6 +439,9 @@ class RecorderService : Service() {
                 beginEncodingWithFallback()
                 if (!sessionActive) return@thread
                 recordingStartedAtMs = SystemClock.elapsedRealtime()
+                captionSegments.clear()
+                energySamples.clear()
+                startCaptionsIfEnabled()
                 startTimer()
                 updateNotification()
             } catch (t: Throwable) {
@@ -487,6 +516,11 @@ class RecorderService : Service() {
                             stopRecording(reason = message)
                         }
                     },
+                    onEnergy = if (settings.smartAnalysis) { rms: Float ->
+                        if (energySamples.size < 20_000) {
+                            energySamples += EnergySample(elapsedMs(), rms)
+                        }
+                    } else null,
                 ).also { it.prepare() }
                 pipeline!!.inputSurface
                     ?: throw IllegalStateException("Encoder surface unavailable")
@@ -567,6 +601,7 @@ class RecorderService : Service() {
             return
         }
         paused = true
+        try { liveCaptions?.pause() } catch (_: Throwable) {}
         pauseStartedAtMs = SystemClock.elapsedRealtime()
         RecorderState.update { it.copy(phase = RecorderPhase.PAUSED) }
         updateNotification()
@@ -584,6 +619,7 @@ class RecorderService : Service() {
         }
         pausedAccumulatedMs += SystemClock.elapsedRealtime() - pauseStartedAtMs
         paused = false
+        try { liveCaptions?.resume() } catch (_: Throwable) {}
         RecorderState.update { it.copy(phase = RecorderPhase.RECORDING) }
         updateNotification()
     }
@@ -616,6 +652,13 @@ class RecorderService : Service() {
 
         val uri = outputUri
         val name = outputName
+        val finalDurationMs = elapsedMs()
+        val segmentsSnapshot = synchronized(captionSegments) { captionSegments.toList() }
+        val energySnapshot = synchronized(energySamples) { energySamples.toList() }
+        try { liveCaptions?.stop() } catch (_: Throwable) {}
+        liveCaptions = null
+        try { captionOverlay?.hide() } catch (_: Throwable) {}
+        captionOverlay = null
         cleanupSession(deleteOutput = !success)
 
         if (success && uri != null) {
@@ -633,6 +676,7 @@ class RecorderService : Service() {
                     errorMessage = reason,
                 )
             }
+            saveSmartSidecars(name, segmentsSnapshot, energySnapshot, finalDurationMs)
             toast("Saved $name to Movies/ScreenRecorder")
         } else {
             RecorderState.update {
@@ -737,6 +781,87 @@ class RecorderService : Service() {
         return name
     }
 
+    /** V4: start live captions (mic paths only); failure never blocks recording. */
+    private fun startCaptionsIfEnabled() {
+        if (!settings.captionsEnabled) return
+        if (settings.audioSource != AudioSource.MICROPHONE &&
+            settings.audioSource != AudioSource.BOTH) {
+            toast("Captions need microphone audio; recording without captions")
+            return
+        }
+        try {
+            if (settings.captionOverlay) {
+                captionOverlay = CaptionOverlay(this).also { it.show() }
+            }
+            val captions = LiveCaptions(
+                context = this,
+                languageTag = settings.captionLanguage,
+                onSegment = { seg ->
+                    captionSegments += TranscriptSegment(seg.startMs, seg.endMs, seg.text)
+                    captionOverlay?.update(seg.text)
+                },
+                onPartial = { text -> captionOverlay?.update(text) },
+                onStatus = { message ->
+                    CrashLog.logMessage("LiveCaptions", message, settingsSummary())
+                    when {
+                        message == "unavailable" -> toast(
+                            "Live captions unavailable on this device; " +
+                                "recording continues")
+                        message.startsWith("error:") -> toast(
+                            "Captions stopped (${message.removePrefix("error:")}); " +
+                                "recording continues. Check caption language " +
+                                "pack / mic permission.")
+                    }
+                },
+            )
+            liveCaptions = captions
+            Handler(Looper.getMainLooper()).post {
+                try {
+                    if (!captions.start { elapsedMs() }) {
+                        toast("Live captions unavailable on this device; " +
+                            "recording continues")
+                    }
+                } catch (t: Throwable) {
+                    CrashLog.logError("LiveCaptions start", t, settingsSummary())
+                }
+            }
+        } catch (t: Throwable) {
+            CrashLog.logError("LiveCaptions setup", t, settingsSummary())
+            toast("Captions unavailable; recording continues")
+        }
+    }
+
+    /** V4: persist transcript + tags/chapters/energy sidecars (best-effort). */
+    private fun saveSmartSidecars(
+        name: String,
+        segments: List<TranscriptSegment>,
+        energy: List<EnergySample>,
+        durationMs: Long,
+    ) {
+        if (name.isBlank()) return
+        if (segments.isEmpty() && energy.isEmpty()) return
+        thread(name = "leklaro-smart-save") {
+            try {
+                if (segments.isNotEmpty()) {
+                    SmartStore.saveTranscript(this, name, segments)
+                }
+                val chapters = if (settings.smartAnalysis) {
+                    ChapterHeuristic.chapters(segments, energy, durationMs)
+                } else emptyList()
+                SmartStore.saveMeta(
+                    this, name,
+                    SmartMeta(
+                        tags = SmartText.autoTags(segments),
+                        chapters = chapters,
+                        energy = energy,
+                    ),
+                )
+            } catch (t: Throwable) {
+                CrashLog.logError("Smart sidecars save", t, settingsSummary())
+            }
+        }
+    }
+
     private fun settingsSummary(): String =
         "audio=${settings.audioSource} res=${settings.resolution} fps=${settings.fps} " +
             "quality=${settings.quality} countdown=${settings.countdownSec} " +
@@ -789,6 +914,10 @@ class RecorderService : Service() {
         watermark = null
         try { shakeWatcher?.stop() } catch (_: Throwable) {}
         shakeWatcher = null
+        try { liveCaptions?.stop() } catch (_: Throwable) {}
+        liveCaptions = null
+        try { captionOverlay?.hide() } catch (_: Throwable) {}
+        captionOverlay = null
         try { frameTee?.stop() } catch (_: Throwable) {}
         frameTee = null
         // Encoders may exist if beginEncoding failed part-way (fail() path).

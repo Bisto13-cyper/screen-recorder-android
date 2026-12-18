@@ -487,3 +487,55 @@ internal fun ToggleRow(
         Switch(checked = checked, onCheckedChange = onChange)
     }
 }
+
+// ---------- V4 smart features ----------
+
+@Composable
+fun CaptionsSection(
+    settings: RecordingSettings,
+    onSettingsChange: (RecordingSettings) -> Unit,
+) {
+    val languages = listOf("" to "Device", "en-US" to "English",
+        "ar-EG" to "العربية", "de-DE" to "Deutsch", "fr-FR" to "Français",
+        "es-ES" to "Español")
+    SectionTitle("Smart features (V4)")
+    Card(colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+        modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            ToggleRow(
+                title = "Live captions & transcript",
+                desc = "Speech-to-text while recording (microphone / both " +
+                    "audio). Prefers Android's on-device recognizer; this " +
+                    "app has no internet permission and uploads nothing. " +
+                    "Transcript is saved on-device for search, chapters, " +
+                    "smart titles/tags and SRT export. Note: the recognizer " +
+                    "opens the mic separately, so on some phones it may be " +
+                    "busy — recording continues either way.",
+                checked = settings.captionsEnabled,
+            ) { onSettingsChange(settings.copy(captionsEnabled = it)) }
+            if (settings.captionsEnabled) {
+                ToggleRow(
+                    title = "Show captions on screen",
+                    desc = "Live caption bar at the bottom — burned into " +
+                        "the recording while shown.",
+                    checked = settings.captionOverlay,
+                ) { onSettingsChange(settings.copy(captionOverlay = it)) }
+                ChipRow(
+                    label = "Caption language",
+                    options = languages.map { it.second },
+                    selectedIndex = languages.indexOfFirst {
+                        it.first == settings.captionLanguage
+                    }.coerceAtLeast(0),
+                ) { onSettingsChange(settings.copy(
+                    captionLanguage = languages[it].first)) }
+            }
+            ToggleRow(
+                title = "Auto chapters & highlights",
+                desc = "Samples audio energy (internal/both path) and " +
+                    "transcript gaps to mark chapters and loud moments " +
+                    "after recording. On-device only.",
+                checked = settings.smartAnalysis,
+            ) { onSettingsChange(settings.copy(smartAnalysis = it)) }
+        }
+    }
+}

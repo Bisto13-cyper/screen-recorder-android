@@ -13,7 +13,7 @@ Record gaming, tutorials, presentations — with microphone, internal
 > and no uploading: the app has **no INTERNET permission** and recordings
 > stay on the device in `Movies/ScreenRecorder`.
 
-## Features (V1 + V2 Creator Tools + V3 Pro Workflow, 1.2.0)
+## Features (V1 + V2 Creator Tools + V3 Pro Workflow + V4 Smart Features, 1.3.0)
 
 - **Modes:** Gaming (60 fps, internal audio, high quality), Tutorial
   (internal + mic, crisp), Presentation (mic, balanced), Silent.
@@ -86,6 +86,30 @@ Record gaming, tutorials, presentations — with microphone, internal
 - **⏰ Delayed start / auto-stop / shake-to-stop (V3):** delay before the
   consent dialog (tap Record again to cancel), auto-stop after
   5/15/30/60 min, optional firm-shake ×3 to stop.
+- **🎙 Live captions & transcript (V4, opt-in):** Settings → Smart
+  features. Android SpeechRecognizer while recording (mic/both),
+  preferring the on-device recognizer (API 31+); this app still has
+  **no INTERNET permission** and uploads nothing. Optional live caption
+  bar burned into the video; timestamped transcript sidecar on-device,
+  language choice (device/English/العربية/Deutsch/Français/Español).
+  The recognizer opens the mic separately, so on some phones it may be
+  busy/unavailable — recording continues and a message explains.
+- **📝 Transcript viewer/search (V4):** editor lists segments (tap to
+  seek, edit text), export/share SRT or TXT; Library search also matches
+  transcript text and tags (💬 badge), tag filter chips.
+- **🏷 Smart naming & tags (V4):** rename dialog suggests a title from
+  transcript keywords; auto tags (EN/AR/DE stopwords) + manual tags,
+  stored in an app-private sidecar, filterable in Library.
+- **📑 Auto chapters & highlights (V4):** audio-energy sampling on the
+  internal/both path (Rust RMS) + transcript gaps → chapters and
+  loud-moment highlights in the editor (tap to seek, add as bookmarks).
+  Mic-only recordings use transcript gaps.
+- **✂ Crop/resize export (V4):** center-crop 9:16 / 1:1 / 4:3 / 16:9
+  and/or resize to 720/480 long edge via MediaCodec+GL transcode,
+  audio copied, progress + cancel, original preserved.
+- **🔇 Silence trim (V4):** detect long silences (energy/transcript)
+  and export a copy with them removed (sample-copy concat; joins are
+  keyframe-bound).
 
 ## Build
 
@@ -212,7 +236,15 @@ indicator) is off by default and user-enabled; see Features.
   especially landscape; circle clip can glitch on some OEM ROMs.
 - Split/merge/speed are sample-copy (no re-encode): split parts may
   overlap by up to one GOP; merge requires matching codec settings;
-  speed copies shift audio pitch. Crop and captions are not yet done.
+  speed copies shift audio pitch.
+- Captions depend on the device speech service + downloaded language
+  packs; accuracy varies, and mic contention can make the recognizer
+  busy on some phones (recording itself is unaffected). Transcript,
+  tags, chapters and energy are app-private sidecars keyed by recording
+  name — renaming outside the app orphans them.
+- Crop/resize is a full transcode (slower, slight quality loss);
+  silence-trim joins are keyframe-bound and may include a breath of
+  audio around cuts.
 - Touch indicator rings at the tapped element's centre, not the
   fingertip; non-clickable surfaces/swipes show nothing (Android
   accessibility limit).
@@ -230,9 +262,11 @@ indicator) is off by default and user-enabled; see Features.
   split/merge/speed/GIF editor, advanced audio, app lock, storage
   manager, delayed start/auto-stop/shake-to-stop. Crop + captions moved
   to V4.
-- **V4:** crop (transcode), captions, scenes/layouts, per-app profiles.
-- **V5:** cloud sync/sharing links, AI highlights/transcription
-  (would need an explicit privacy re-design + INTERNET permission).
+- **V4 (this, 1.3.0):** live captions/transcript + SRT, transcript
+  search, smart naming/tags, auto chapters/highlights, crop/resize
+  transcode, silence trim. All on-device; no INTERNET permission.
+- **V5:** cloud sync/sharing links, scenes/layouts, per-app profiles
+  (cloud would need an explicit privacy re-design + INTERNET).
 
 
 ## Troubleshooting
@@ -300,3 +334,12 @@ Common cases:
     biometric unlock; wrong PIN rejected; remove PIN.
 21. V3 storage: totals/largest sane; auto-delete policy preview keeps
     favorites; delayed start + cancel; auto-stop 5 min (or shake ×3).
+22. V4 captions: enable Smart features → captions on, mic/both, speak
+    with pauses → live bar visible in video; editor transcript segments
+    tap-seek, edit one, export SRT; Library search a spoken word.
+23. V4 smart: rename shows suggested title; tags shown/filterable;
+    chapters + highlights listed, tap seeks, add-as-bookmark works.
+24. V4 crop/resize: export 9:16 and 720 copies → correct aspect, audio
+    in sync, original intact; cancel mid-export leaves no partial file.
+25. V4 silence trim: record speech with 5 s gaps → export removes gaps,
+    speech intact.

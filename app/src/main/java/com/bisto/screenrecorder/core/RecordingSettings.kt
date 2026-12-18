@@ -95,6 +95,15 @@ data class RecordingSettings(
     val keepLastN: Int = 0,
     /** Warn before recording when free space below this many MB; 0=off. */
     val freeWarnMb: Int = 500,
+    // ---- V4 smart features ----
+    /** Live captions/transcription while recording (mic/both only). */
+    val captionsEnabled: Boolean = false,
+    /** Show live caption text as overlay (burned into recording). */
+    val captionOverlay: Boolean = true,
+    /** BCP-47 tag, "" = device default. */
+    val captionLanguage: String = "",
+    /** Energy sampling + auto chapters/highlights after recording. */
+    val smartAnalysis: Boolean = true,
 ) {
     fun applyPreset(preset: ModePreset): RecordingSettings = copy(
         mode = preset,
@@ -186,6 +195,10 @@ class SettingsStore(context: Context) {
             autoDeleteDays = prefs.getInt("autoDeleteDays", d.autoDeleteDays),
             keepLastN = prefs.getInt("keepLastN", d.keepLastN),
             freeWarnMb = prefs.getInt("freeWarnMb", d.freeWarnMb),
+            captionsEnabled = prefs.getBoolean("captions", d.captionsEnabled),
+            captionOverlay = prefs.getBoolean("captionOverlay", d.captionOverlay),
+            captionLanguage = prefs.getString("captionLanguage", d.captionLanguage) ?: d.captionLanguage,
+            smartAnalysis = prefs.getBoolean("smartAnalysis", d.smartAnalysis),
         )
     }
 
@@ -218,6 +231,10 @@ class SettingsStore(context: Context) {
             .putInt("autoDeleteDays", s.autoDeleteDays)
             .putInt("keepLastN", s.keepLastN)
             .putInt("freeWarnMb", s.freeWarnMb)
+            .putBoolean("captions", s.captionsEnabled)
+            .putBoolean("captionOverlay", s.captionOverlay)
+            .putString("captionLanguage", s.captionLanguage)
+            .putBoolean("smartAnalysis", s.smartAnalysis)
             .apply()
     }
 }

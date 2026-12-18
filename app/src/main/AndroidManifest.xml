@@ -36,6 +36,15 @@
 
     <!-- Deliberately NO android.permission.INTERNET: local-only app. -->
 
+    <!-- V4 captions: package visibility for the system speech service
+         (Android 11+); recognition itself needs no new permission
+         beyond RECORD_AUDIO, already requested for mic recording. -->
+    <queries>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+    </queries>
+
     <uses-feature
         android:name="android.hardware.microphone"
         android:required="false" />

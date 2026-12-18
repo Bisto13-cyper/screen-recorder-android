@@ -191,6 +191,7 @@ class RecordingsRepository(private val context: Context) {
                     setFavorite(displayName, true)
                 }
                 BookmarkStore.renameRecording(context, oldName, displayName)
+                com.bisto.screenrecorder.core.SmartStore.renameRecording(context, oldName, displayName)
             }
             updated
         } catch (_: Throwable) {

@@ -43,7 +43,18 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.bisto.screenrecorder.core.Bookmark
 import com.bisto.screenrecorder.core.BookmarkStore
+import android.content.Intent
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.OutlinedTextField
+import com.bisto.screenrecorder.core.Chapter
+import com.bisto.screenrecorder.core.ChapterHeuristic
 import com.bisto.screenrecorder.core.Format
+import com.bisto.screenrecorder.core.SmartMeta
+import com.bisto.screenrecorder.core.SmartStore
+import com.bisto.screenrecorder.core.TranscriptCodec
+import com.bisto.screenrecorder.core.TranscriptSegment
+import com.bisto.screenrecorder.editor.CropAspect
+import com.bisto.screenrecorder.editor.Transcode
 import com.bisto.screenrecorder.editor.VideoEditor
 import com.bisto.screenrecorder.editor.VideoEditorPro
 import com.bisto.screenrecorder.library.RecordingsRepository
@@ -89,6 +100,14 @@ fun EditorTab(
 
     var bookmarks by remember(item.uri) { mutableStateOf<List<Bookmark>>(emptyList()) }
     var mergeCandidates by remember(item.uri) { mutableStateOf<List<RecordingItem>>(emptyList()) }
+    // V4 smart: transcript, chapters/tags/energy, crop choice, cancel flag.
+    var segments by remember(item.uri) { mutableStateOf<List<TranscriptSegment>>(emptyList()) }
+    var smartMeta by remember(item.uri) { mutableStateOf(SmartMeta(emptyList(), emptyList(), emptyList())) }
+    var cropAspect by remember(item.uri) { mutableStateOf(CropAspect.VERTICAL_9_16) }
+    var cropMaxEdge by remember(item.uri) { mutableStateOf(0) }
+    var exportCancelled by remember { mutableStateOf(false) }
+    var editingSegment by remember { mutableStateOf<TranscriptSegment?>(null) }
+    var newTag by remember(item.uri) { mutableStateOf("") }
     var mergeWith by remember(item.uri) { mutableStateOf<RecordingItem?>(null) }
 
     // Probe duration if MediaStore did not provide one, and load bookmarks.
@@ -98,6 +117,12 @@ fun EditorTab(
         positionMs = 0
         bookmarks = withContext(Dispatchers.IO) {
             BookmarkStore.list(context, item.name)
+        }
+        segments = withContext(Dispatchers.IO) {
+            SmartStore.loadTranscript(context, item.name)
+        }
+        smartMeta = withContext(Dispatchers.IO) {
+            SmartStore.loadMeta(context, item.name)
         }
         mergeCandidates = withContext(Dispatchers.IO) {
             try {
@@ -154,6 +179,7 @@ fun EditorTab(
         action: (onProgress: (Float) -> Unit) -> Result<*>,
     ) {
         if (busy) return
+        exportCancelled = false
         busy = true
         progress = 0f
         status = workingMessage
@@ -377,6 +403,9 @@ fun EditorTab(
                 }
 
                 if (busy) {
+                    OutlinedButton(onClick = { exportCancelled = true }) {
+                        Text("Cancel export")
+                    }
                     if (progress > 0f) {
                         LinearProgressIndicator(
                             progress = { progress },
@@ -491,6 +520,227 @@ fun EditorTab(
             }
         }
 
+
+        // ---- V4 smart: chapters, transcript, tags, crop, silence trim ----
+        Card(
+            colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Smart (V4)", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+
+                val chapters: List<Chapter> = smartMeta.chapters.ifEmpty {
+                    if (durationMs > 0) ChapterHeuristic.chapters(
+                        segments, smartMeta.energy, durationMs)
+                    else emptyList()
+                }
+                Text("Chapters & highlights", fontWeight = FontWeight.SemiBold)
+                if (chapters.isEmpty()) {
+                    Text("No chapters yet — record with captions / smart " +
+                        "analysis on, or a longer recording with pauses.",
+                        color = LeklaroColors.Muted, fontSize = 13.sp)
+                } else {
+                    for (chapter in chapters) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            TextButton(
+                                onClick = { seekTo(chapter.atMs) },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("${Format.duration(chapter.atMs)}  " +
+                                    (if (chapter.kind == "highlight") "🔥 " else "📑 ") +
+                                    chapter.title, color = LeklaroColors.Cyan)
+                            }
+                            TextButton(onClick = {
+                                scope.launch {
+                                    bookmarks = withContext(Dispatchers.IO) {
+                                        BookmarkStore.add(context, item.name,
+                                            chapter.atMs, chapter.title)
+                                    }
+                                    status = "Added chapter as bookmark."
+                                    statusIsError = false
+                                }
+                            }) { Text("🔖") }
+                        }
+                    }
+                }
+
+                Text("Transcript", fontWeight = FontWeight.SemiBold)
+                if (segments.isEmpty()) {
+                    Text("No transcript. Enable Settings → Smart features → " +
+                        "Live captions and record with microphone audio.",
+                        color = LeklaroColors.Muted, fontSize = 13.sp)
+                } else {
+                    for (segment in segments.take(200)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            TextButton(
+                                onClick = { seekTo(segment.startMs) },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("${Format.duration(segment.startMs)}  " +
+                                    segment.text, color = LeklaroColors.Cyan)
+                            }
+                            TextButton(onClick = { editingSegment = segment }) {
+                                Text("✎")
+                            }
+                        }
+                    }
+                    if (segments.size > 200) {
+                        Text("… ${segments.size - 200} more segments",
+                            color = LeklaroColors.Muted, fontSize = 12.sp)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                try {
+                                    val send = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(Intent.EXTRA_SUBJECT,
+                                            item.name.removeSuffix(".mp4") + ".srt")
+                                        putExtra(Intent.EXTRA_TEXT,
+                                            TranscriptCodec.toSrt(segments))
+                                    }
+                                    context.startActivity(Intent.createChooser(
+                                        send, "Share SRT subtitles"))
+                                } catch (t: Throwable) {
+                                    status = "Could not share SRT: ${t.message}"
+                                    statusIsError = true
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) { Text("Share SRT") }
+                        OutlinedButton(
+                            onClick = {
+                                try {
+                                    val send = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(Intent.EXTRA_SUBJECT,
+                                            item.name.removeSuffix(".mp4") + " transcript")
+                                        putExtra(Intent.EXTRA_TEXT,
+                                            TranscriptCodec.toPlainText(segments))
+                                    }
+                                    context.startActivity(Intent.createChooser(
+                                        send, "Share transcript"))
+                                } catch (t: Throwable) {
+                                    status = "Could not share transcript: ${t.message}"
+                                    statusIsError = true
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) { Text("Share TXT") }
+                    }
+                }
+
+                Text("Tags", fontWeight = FontWeight.SemiBold)
+                if (smartMeta.tags.isNotEmpty()) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for (tag in smartMeta.tags.take(8)) {
+                            FilterChip(
+                                selected = true,
+                                onClick = {
+                                    val updated = smartMeta.tags - tag
+                                    scope.launch {
+                                        withContext(Dispatchers.IO) {
+                                            SmartStore.updateTags(context, item.name, updated)
+                                        }
+                                        smartMeta = smartMeta.copy(tags = updated)
+                                    }
+                                },
+                                label = { Text("#$tag ✕") },
+                            )
+                        }
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = newTag, onValueChange = { newTag = it },
+                        label = { Text("Add tag") }, singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedButton(
+                        enabled = newTag.isNotBlank(),
+                        onClick = {
+                            val tag = newTag.trim().lowercase().removePrefix("#")
+                            val updated = (smartMeta.tags + tag).distinct()
+                            newTag = ""
+                            scope.launch {
+                                withContext(Dispatchers.IO) {
+                                    SmartStore.updateTags(context, item.name, updated)
+                                }
+                                smartMeta = smartMeta.copy(tags = updated)
+                            }
+                        },
+                    ) { Text("Add") }
+                }
+
+                Text("Crop / resize export (transcode)", fontWeight = FontWeight.SemiBold)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for (aspect in CropAspect.entries) {
+                        FilterChip(
+                            selected = cropAspect == aspect,
+                            onClick = { cropAspect = aspect },
+                            label = { Text(aspect.label) },
+                        )
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for ((label, edge) in listOf("Full" to 0, "720" to 720, "480" to 480)) {
+                        FilterChip(
+                            selected = cropMaxEdge == edge,
+                            onClick = { cropMaxEdge = edge },
+                            label = { Text(label) },
+                        )
+                    }
+                }
+                Button(
+                    enabled = !busy,
+                    onClick = {
+                        val aspect = cropAspect
+                        val edge = cropMaxEdge
+                        val outName = item.name.removeSuffix(".mp4") +
+                            "_" + aspect.label.replace(":", "x") +
+                            (if (edge > 0) "_$edge" else "") + ".mp4"
+                        runExport(
+                            workingMessage = "Transcoding crop/resize…",
+                            successMessage = "Saved $outName to Movies/ScreenRecorder.",
+                        ) { onProgress ->
+                            Transcode.cropResize(
+                                context, item.uri, aspect, edge, outName,
+                                onProgress, isCancelled = { exportCancelled })
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Export cropped/resized copy") }
+
+                OutlinedButton(
+                    enabled = !busy && durationMs > 0 &&
+                        (segments.isNotEmpty() || smartMeta.energy.isNotEmpty()),
+                    onClick = {
+                        val remove = ChapterHeuristic.silenceRanges(
+                            segments, smartMeta.energy, durationMs)
+                        val keep = ChapterHeuristic.keepRanges(durationMs, remove)
+                        if (remove.isEmpty() || keep.isEmpty()) {
+                            status = "No long silences detected to remove."
+                            statusIsError = false
+                        } else {
+                            val outName = item.name.removeSuffix(".mp4") +
+                                "_nosilence.mp4"
+                            runExport(
+                                workingMessage = "Removing ${remove.size} silence(s)…",
+                                successMessage = "Saved $outName to Movies/ScreenRecorder.",
+                            ) { onProgress ->
+                                Transcode.silenceTrim(
+                                    context, item.uri, keep, outName,
+                                    onProgress, isCancelled = { exportCancelled })
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("🔇 Export without long silences") }
+            }
+        }
+
         Card(
             colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
             modifier = Modifier.fillMaxWidth(),
@@ -546,6 +796,39 @@ fun EditorTab(
                 }
             }
         }
+    }
+
+    editingSegment?.let { segment ->
+        var edited by remember(segment) { mutableStateOf(segment.text) }
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { editingSegment = null },
+            title = { Text("Edit caption at ${Format.duration(segment.startMs)}") },
+            text = {
+                OutlinedTextField(
+                    value = edited, onValueChange = { edited = it },
+                    label = { Text("Text") },
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val updated = segments.map {
+                        if (it === segment || (it.startMs == segment.startMs &&
+                                it.endMs == segment.endMs)) it.copy(text = edited.trim())
+                        else it
+                    }.filter { it.text.isNotBlank() }
+                    editingSegment = null
+                    scope.launch {
+                        withContext(Dispatchers.IO) {
+                            SmartStore.saveTranscript(context, item.name, updated)
+                        }
+                        segments = updated
+                    }
+                }) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingSegment = null }) { Text("Cancel") }
+            },
+        )
     }
 }
 
