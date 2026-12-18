@@ -5,6 +5,8 @@ import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.view.Gravity
 import android.view.MotionEvent
@@ -32,6 +34,10 @@ class OverlayController(
 ) {
     private val windowManager =
         context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+    // All view mutation must happen on the main thread: the recorder's
+    // timer/countdown threads call update() and would otherwise throw
+    // CalledFromWrongThreadException and kill the app mid-recording.
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var root: LinearLayout? = null
     private var timerView: TextView? = null
     private var pauseButton: Button? = null
@@ -43,6 +49,10 @@ class OverlayController(
     val isShowing: Boolean get() = root != null
 
     fun show() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { show() }
+            return
+        }
         if (root != null) return
         if (!Settings.canDrawOverlays(context)) return
 
@@ -144,7 +154,10 @@ class OverlayController(
                     if (moved) {
                         p.x = startX + dx
                         p.y = startY + dy
-                        root?.let { windowManager.updateViewLayout(it, p) }
+                        root?.let {
+                            try { windowManager.updateViewLayout(it, p) }
+                            catch (_: Throwable) {}
+                        }
                     }
                     true
                 }
@@ -163,6 +176,10 @@ class OverlayController(
     }
 
     fun update(elapsedMs: Long, isPaused: Boolean, countdownLeftSec: Int = 0) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { update(elapsedMs, isPaused, countdownLeftSec) }
+            return
+        }
         paused = isPaused
         timerView?.text = when {
             countdownLeftSec > 0 -> "Starting in $countdownLeftSec…"
@@ -173,6 +190,10 @@ class OverlayController(
     }
 
     fun hide() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { hide() }
+            return
+        }
         root?.let {
             try { windowManager.removeView(it) } catch (_: Throwable) {}
         }

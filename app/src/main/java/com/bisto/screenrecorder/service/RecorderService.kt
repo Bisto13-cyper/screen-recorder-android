@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -15,7 +16,9 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.SystemClock
@@ -28,6 +31,7 @@ import com.bisto.screenrecorder.MainActivity
 import com.bisto.screenrecorder.R
 import com.bisto.screenrecorder.audio.PcmMuxerPipeline
 import com.bisto.screenrecorder.core.AudioSource
+import com.bisto.screenrecorder.core.CrashLog
 import com.bisto.screenrecorder.core.Format
 import com.bisto.screenrecorder.core.Quality
 import com.bisto.screenrecorder.core.RecorderPhase
@@ -136,6 +140,19 @@ class RecorderService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        try {
+            handleStartCommand(intent)
+        } catch (t: Throwable) {
+            // Never let a start-path exception crash the app: surface it.
+            CrashLog.logError("RecorderService.onStartCommand(${intent?.action})", t, settingsSummary())
+            if (intent?.action == ACTION_START || sessionActive) {
+                fail("Recording could not start: ${t.message ?: t.javaClass.simpleName}")
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun handleStartCommand(intent: Intent?) {
         when (intent?.action) {
             ACTION_START -> {
                 if (sessionActive) {
@@ -160,7 +177,6 @@ class RecorderService : Service() {
                 }
             }
         }
-        return START_NOT_STICKY
     }
 
     override fun onDestroy() {
@@ -191,8 +207,12 @@ class RecorderService : Service() {
             internalGain = intent.getFloatExtra(EXTRA_INTERNAL_GAIN, 1f),
         )
         val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
-        @Suppress("DEPRECATION")
-        val resultData: Intent? = intent.getParcelableExtra(EXTRA_RESULT_DATA)
+        val resultData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(EXTRA_RESULT_DATA)
+        }
         if (resultData == null) {
             fail("Missing screen-capture consent result")
             return
@@ -214,16 +234,34 @@ class RecorderService : Service() {
         }
 
         createNotificationChannel()
-        startForegroundWithTypes()
+        try {
+            startForegroundWithTypes()
+        } catch (t: Throwable) {
+            // Android 14+ throws SecurityException here if the FGS type does
+            // not match manifest/permissions. Surface, don't crash.
+            fail("Could not start recording service: ${t.message}", t)
+            return
+        }
 
         val manager = getSystemService(MediaProjectionManager::class.java)
         projection = try {
             manager.getMediaProjection(resultCode, resultData)
         } catch (t: Throwable) {
-            fail("Could not start screen capture: ${t.message}")
+            fail("Could not start screen capture: ${t.message}", t)
             return
         }
-        projection?.registerCallback(projectionCallback, null)
+        if (projection == null) {
+            fail("Screen capture consent was not accepted by Android. Please try again.")
+            return
+        }
+        // Required before createVirtualDisplay on API 34+; explicit main
+        // handler so onStop is delivered predictably.
+        try {
+            projection!!.registerCallback(projectionCallback, Handler(Looper.getMainLooper()))
+        } catch (t: Throwable) {
+            fail("Could not register screen-capture callback: ${t.message}", t)
+            return
+        }
 
         if (settings.overlayEnabled) {
             overlay = OverlayController(
@@ -232,9 +270,16 @@ class RecorderService : Service() {
                     startService(actionIntent(this, ACTION_TOGGLE_PAUSE))
                 },
                 onStop = { startService(actionIntent(this, ACTION_STOP)) },
-            ).also { it.show() }
+            ).also {
+                try { it.show() } catch (t: Throwable) {
+                    // Overlay is optional; never let it kill a recording.
+                    CrashLog.logError("Overlay show", t, settingsSummary())
+                }
+            }
         }
-        acquireWakeLock()
+        try { acquireWakeLock() } catch (t: Throwable) {
+            CrashLog.logError("WakeLock acquire", t, settingsSummary())
+        }
 
         // Countdown runs off the main thread; encoding starts afterwards.
         thread(name = "leklaro-countdown") {
@@ -243,7 +288,11 @@ class RecorderService : Service() {
                 RecorderState.update { it.copy(countdownLeftSec = left) }
                 overlay?.update(0, false, countdownLeftSec = left)
                 updateNotification()
-                Thread.sleep(1000)
+                try {
+                    Thread.sleep(1000)
+                } catch (_: InterruptedException) {
+                    return@thread
+                }
                 left--
             }
             if (countdownCancelled || !sessionActive) return@thread
@@ -251,17 +300,47 @@ class RecorderService : Service() {
                 it.copy(phase = RecorderPhase.RECORDING, countdownLeftSec = 0)
             }
             try {
-                beginEncoding()
+                beginEncodingWithFallback()
+                if (!sessionActive) return@thread
                 recordingStartedAtMs = SystemClock.elapsedRealtime()
                 startTimer()
                 updateNotification()
             } catch (t: Throwable) {
                 Log.e(TAG, "beginEncoding failed", t)
-                fail(t.message ?: "Recording failed to start")
+                fail(
+                    "Recording failed to start: ${t.message ?: t.javaClass.simpleName}. " +
+                        "Try 720p / 30 fps or a different audio source. " +
+                        "Details are in Settings → Diagnostics.",
+                    t,
+                )
             }
         }
     }
 
+    /**
+     * Some devices reject the requested encoder size/fps outright
+     * (prepare()/configure() throws). Retry once at a safe 720p/30
+     * configuration with the same audio source before giving up.
+     */
+    private fun beginEncodingWithFallback() {
+        try {
+            beginEncoding()
+        } catch (first: Throwable) {
+            CrashLog.logError("beginEncoding (requested settings)", first, settingsSummary())
+            releaseEncoders()
+            cleanupOutputOnly()
+            if (settings.resolution == Resolution.P720 && settings.fps <= 30) throw first
+            settings = settings.copy(
+                resolution = Resolution.P720,
+                fps = 30,
+                quality = Quality.BALANCED,
+            )
+            Log.w(TAG, "Retrying encoding at 720p/30 after: ${first.message}")
+            beginEncoding()
+        }
+    }
+
+    @Synchronized
     private fun beginEncoding() {
         val proj = projection ?: throw IllegalStateException("No MediaProjection")
         val metrics = displayMetrics()
@@ -291,7 +370,12 @@ class RecorderService : Service() {
                     outputFd = outputFd!!.fileDescriptor,
                     onError = { message ->
                         Log.e(TAG, message)
-                        stopRecording(reason = message)
+                        CrashLog.logMessage("PcmMuxerPipeline", message, settingsSummary())
+                        // Called from encoder threads: stop on a fresh
+                        // thread so pipeline.stop() never joins itself.
+                        thread(name = "leklaro-stop-on-error") {
+                            stopRecording(reason = message)
+                        }
                     },
                 ).also { it.prepare() }
                 pipeline!!.inputSurface
@@ -349,7 +433,7 @@ class RecorderService : Service() {
             mediaRecorder?.pause()
             pipeline?.pause()
         } catch (t: Throwable) {
-            Log.w(TAG, "pause failed", t)
+            CrashLog.logError("pause", t, settingsSummary())
             return
         }
         paused = true
@@ -365,7 +449,7 @@ class RecorderService : Service() {
             mediaRecorder?.resume()
             pipeline?.resume()
         } catch (t: Throwable) {
-            Log.w(TAG, "resume failed", t)
+            CrashLog.logError("resume", t, settingsSummary())
             return
         }
         pausedAccumulatedMs += SystemClock.elapsedRealtime() - pauseStartedAtMs
@@ -403,7 +487,11 @@ class RecorderService : Service() {
         cleanupSession(deleteOutput = !success)
 
         if (success && uri != null) {
-            RecordingsRepository(this).publishRecording(uri)
+            try {
+                RecordingsRepository(this).publishRecording(uri)
+            } catch (t: Throwable) {
+                CrashLog.logError("publishRecording", t, settingsSummary())
+            }
             RecorderState.update {
                 it.copy(
                     phase = RecorderPhase.IDLE,
@@ -429,8 +517,14 @@ class RecorderService : Service() {
         stopSelf()
     }
 
-    private fun fail(message: String) {
-        Log.e(TAG, message)
+    private fun settingsSummary(): String =
+        "audio=${settings.audioSource} res=${settings.resolution} fps=${settings.fps} " +
+            "quality=${settings.quality} countdown=${settings.countdownSec} " +
+            "overlay=${settings.overlayEnabled}"
+
+    private fun fail(message: String, cause: Throwable? = null) {
+        Log.e(TAG, message, cause)
+        CrashLog.logError("RecorderService.fail", cause ?: RuntimeException(message), settingsSummary())
         sessionActive = false
         cleanupSession(deleteOutput = true)
         RecorderState.update {
@@ -441,12 +535,35 @@ class RecorderService : Service() {
         stopSelf()
     }
 
+    private fun releaseEncoders() {
+        try { mediaRecorder?.release() } catch (_: Throwable) {}
+        mediaRecorder = null
+        try { pipeline?.stop() } catch (_: Throwable) {}
+        pipeline = null
+        try { virtualDisplay?.release() } catch (_: Throwable) {}
+        virtualDisplay = null
+    }
+
+    private fun cleanupOutputOnly() {
+        try { outputFd?.close() } catch (_: Throwable) {}
+        outputFd = null
+        outputUri?.let { uri ->
+            try { contentResolver.delete(uri, null, null) } catch (_: Throwable) {}
+        }
+        outputUri = null
+    }
+
     /** Release projection/display/overlay/fd; optionally delete partial file. */
     private fun cleanupSession(deleteOutput: Boolean) {
         timerThread?.interrupt()
         timerThread = null
         overlay?.hide()
         overlay = null
+        // Encoders may exist if beginEncoding failed part-way (fail() path).
+        try { mediaRecorder?.release() } catch (_: Throwable) {}
+        mediaRecorder = null
+        try { pipeline?.stop() } catch (_: Throwable) {}
+        pipeline = null
         try { virtualDisplay?.release() } catch (_: Throwable) {}
         virtualDisplay = null
         projection?.let {
@@ -501,11 +618,28 @@ class RecorderService : Service() {
         val notification = buildNotification()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            if (settings.audioSource == AudioSource.MICROPHONE ||
-                settings.audioSource == AudioSource.BOTH) {
+            // Android 14+: claiming the microphone FGS type without the
+            // RECORD_AUDIO runtime permission throws SecurityException.
+            // Only claim it for mic sources when permission is granted.
+            val micGranted = checkSelfPermission(
+                android.Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            if ((settings.audioSource == AudioSource.MICROPHONE ||
+                    settings.audioSource == AudioSource.BOTH) && micGranted) {
                 types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
             }
-            startForeground(NOTIFICATION_ID, notification, types)
+            try {
+                startForeground(NOTIFICATION_ID, notification, types)
+            } catch (t: SecurityException) {
+                // Fall back to mediaProjection-only rather than crashing;
+                // mic capture may then be restricted by the platform, but
+                // the session start itself must not take the app down.
+                CrashLog.logError("startForeground(types=$types) fallback", t, settingsSummary())
+                startForeground(
+                    NOTIFICATION_ID, notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
+                )
+            }
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
@@ -578,17 +712,32 @@ class RecorderService : Service() {
     private fun displayMetrics(): DisplayMetrics {
         val wm = getSystemService(WindowManager::class.java)
         val metrics = DisplayMetrics()
-        @Suppress("DEPRECATION")
-        wm.defaultDisplay.getRealMetrics(metrics)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = wm.currentWindowMetrics.bounds
+            metrics.widthPixels = bounds.width()
+            metrics.heightPixels = bounds.height()
+            metrics.densityDpi = resources.displayMetrics.densityDpi
+        } else {
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay.getRealMetrics(metrics)
+        }
+        if (metrics.widthPixels <= 0 || metrics.heightPixels <= 0) {
+            val fallback = resources.displayMetrics
+            metrics.widthPixels = fallback.widthPixels
+            metrics.heightPixels = fallback.heightPixels
+            metrics.densityDpi = fallback.densityDpi
+        }
         return metrics
     }
 
     private fun currentOrientationHint(): Int {
-        val rotation = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            display?.rotation ?: android.view.Surface.ROTATION_0
-        } else {
+        // Service contexts are not always associated with a display;
+        // Context.getDisplay() can throw UnsupportedOperationException.
+        val rotation = try {
             @Suppress("DEPRECATION")
             (getSystemService(WindowManager::class.java)).defaultDisplay.rotation
+        } catch (_: Throwable) {
+            android.view.Surface.ROTATION_0
         }
         return when (rotation) {
             android.view.Surface.ROTATION_90 -> 90

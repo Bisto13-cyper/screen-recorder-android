@@ -105,6 +105,16 @@ class PcmMuxerPipeline(
     /** Create codecs + muxer + audio records. Throws on hard failure. */
     @SuppressLint("MissingPermission") // caller checked RECORD_AUDIO for mic sources
     fun prepare() {
+        try {
+            prepareInternal()
+        } catch (t: Throwable) {
+            // Don't leak half-created codecs/records into a retry.
+            releaseAll()
+            throw t
+        }
+    }
+
+    private fun prepareInternal() {
         val videoFormat = MediaFormat.createVideoFormat(
             MediaFormat.MIMETYPE_VIDEO_AVC, width, height
         ).apply {
@@ -207,10 +217,26 @@ class PcmMuxerPipeline(
     fun start() {
         check(!running.get()) { "pipeline already running" }
         running.set(true)
-        videoCodec?.start()
-        audioCodec?.start()
-        micRecord?.startRecording()
-        internalRecord?.startRecording()
+        try {
+            videoCodec?.start()
+            audioCodec?.start()
+            micRecord?.let { record ->
+                record.startRecording()
+                check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                    "Microphone failed to start (permission revoked or in use?)"
+                }
+            }
+            internalRecord?.let { record ->
+                record.startRecording()
+                check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                    "Internal audio capture failed to start on this device"
+                }
+            }
+        } catch (t: Throwable) {
+            running.set(false)
+            releaseAll()
+            throw t
+        }
         videoThread = thread(name = "leklaro-video-drain") { drainVideo() }
         audioThread = thread(name = "leklaro-audio") { captureAndEncodeAudio() }
     }
@@ -251,8 +277,10 @@ class PcmMuxerPipeline(
             Log.w(TAG, "signalEndOfInputStream failed", t)
         }
         // Audio thread exits on stopRequested and queues EOS itself.
-        audioThread?.join(3_000)
-        videoThread?.join(3_000)
+        // Never join ourselves (onError can originate on these threads).
+        val current = Thread.currentThread()
+        if (audioThread !== current) audioThread?.join(3_000)
+        if (videoThread !== current) videoThread?.join(3_000)
         synchronized(muxerLock) {
             try {
                 if (muxerStarted) muxer?.stop()
@@ -378,8 +406,9 @@ class PcmMuxerPipeline(
         while (readTotal < want && !stopRequested) {
             val n = record.read(scratch, readTotal, want - readTotal)
             if (n < 0) {
-                Log.w(TAG, "AudioRecord.read error $n")
-                break
+                // ERROR_DEAD_OBJECT / ERROR_INVALID_OPERATION: source died.
+                // Surface it instead of silently muxing silence forever.
+                throw IllegalStateException("Audio capture stopped unexpectedly (error $n)")
             }
             readTotal += n
         }

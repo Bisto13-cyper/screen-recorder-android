@@ -34,6 +34,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.bisto.screenrecorder.core.AudioSource
+import com.bisto.screenrecorder.core.CrashLog
+import com.bisto.screenrecorder.core.RecorderPhase
 import com.bisto.screenrecorder.core.RecorderState
 import com.bisto.screenrecorder.core.RecordingSettings
 import com.bisto.screenrecorder.core.SettingsStore
@@ -89,13 +91,29 @@ class MainActivity : ComponentActivity() {
     private val consentLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             if (result.resultCode == Activity.RESULT_OK && result.data != null) {
-                val intent = RecorderService.startIntent(
-                    context = this,
-                    resultCode = result.resultCode,
-                    resultData = result.data!!,
-                    settings = settingsState.value,
-                )
-                ContextCompat.startForegroundService(this, intent)
+                try {
+                    val intent = RecorderService.startIntent(
+                        context = this,
+                        resultCode = result.resultCode,
+                        resultData = result.data!!,
+                        settings = settingsState.value,
+                    )
+                    ContextCompat.startForegroundService(this, intent)
+                } catch (t: Throwable) {
+                    // e.g. ForegroundServiceStartNotAllowedException on
+                    // Android 12+ if the activity was no longer visible.
+                    CrashLog.logError("startForegroundService", t,
+                        "audio=${settingsState.value.audioSource}")
+                    RecorderState.update {
+                        it.copy(
+                            phase = RecorderPhase.ERROR,
+                            errorMessage = "Recording could not start: " +
+                                (t.message ?: t.javaClass.simpleName) +
+                                ". Details in Settings → Diagnostics.",
+                        )
+                    }
+                    toast("Recording could not start — see Settings → Diagnostics")
+                }
             } else {
                 toast("Screen capture cancelled — nothing was recorded.")
             }
@@ -251,8 +269,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun launchConsent() {
-        val manager = getSystemService(MediaProjectionManager::class.java)
-        consentLauncher.launch(manager.createScreenCaptureIntent())
+        if (RecorderState.state.value.isActive) return
+        try {
+            val manager = getSystemService(MediaProjectionManager::class.java)
+            consentLauncher.launch(manager.createScreenCaptureIntent())
+        } catch (t: Throwable) {
+            CrashLog.logError("launchConsent", t, null)
+            toast("Could not open screen-capture consent: ${t.message}")
+        }
     }
 
     private fun toast(message: String) {

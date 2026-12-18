@@ -160,6 +160,35 @@ accessibility service, no device-admin tricks.
 - **V5:** cloud sync/sharing links, AI highlights/transcription
   (would need an explicit privacy re-design + INTERNET permission).
 
+
+## Troubleshooting
+
+**App stops / recording fails to start (fixed in 1.0.1):** the floating
+overlay timer was updated from the recorder's background timer thread;
+Android views may only be touched from the main thread, so the app could
+crash seconds after recording started. All overlay updates are now posted
+to the main thread. The whole start sequence is additionally guarded:
+foreground-service type/permission mismatches (Android 14+), encoder
+rejections (one automatic retry at 720p/30), overlay/wake-lock failures
+and pipeline errors now surface as an in-app error instead of a crash,
+and partial output files are cleaned up.
+
+**Still failing? Send the exact error:** open **Settings → Diagnostics →
+Share log**. Every handled failure and uncaught crash is appended to
+`filesDir/crash-log.txt` with timestamp, device/Android version, app
+version, recording settings and stack trace. The log never leaves the
+device unless you share it.
+
+Common cases:
+
+- *Internal audio silent:* the source app opted out of playback capture
+  (Android rule), or it is DRM/protected content.
+- *"Could not start recording service":* usually a foreground-service
+  permission/type restriction on that OEM/Android version — the log
+  contains the exact exception.
+- *Encoder retry message:* the device rejected the requested
+  resolution/fps; recording continued at 720p/30.
+
 ## Device test checklist
 
 1. Install debug APK; open app; grant notifications.

@@ -23,6 +23,10 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -32,6 +36,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.bisto.screenrecorder.NativeCore
 import com.bisto.screenrecorder.core.AudioSource
+import com.bisto.screenrecorder.core.CrashLog
 import com.bisto.screenrecorder.core.ModePreset
 import com.bisto.screenrecorder.core.Quality
 import com.bisto.screenrecorder.core.RecordingSettings
@@ -199,11 +204,14 @@ fun SettingsTab(
             }
         }
 
+        SectionTitle("Diagnostics")
+        DiagnosticsCard()
+
         SectionTitle("About")
         Card(colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
             modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("Leklaro Recorder 1.0.0", fontWeight = FontWeight.SemiBold)
+                Text("Leklaro Recorder 1.0.1", fontWeight = FontWeight.SemiBold)
                 Text(
                     if (NativeCore.isNativeLoaded)
                         "Rust recorder-core: loaded (native audio mixing)"
@@ -260,6 +268,54 @@ private fun PermissionRow(
         }
         if (!granted) {
             OutlinedButton(onClick = onRequest) { Text("Allow") }
+        }
+    }
+}
+
+
+@Composable
+private fun DiagnosticsCard() {
+    val context = LocalContext.current
+    var refreshKey by remember { mutableStateOf(0) }
+    val lastEntry = remember(refreshKey) { CrashLog.lastEntry(context) }
+    Card(colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+        modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Last error / crash log", fontWeight = FontWeight.SemiBold)
+            Text(
+                lastEntry?.take(1200)
+                    ?: "No errors recorded yet. If recording fails, the exact " +
+                        "error will appear here — share it when reporting a bug.",
+                color = LeklaroColors.Muted, fontSize = 12.sp,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedButton(
+                    enabled = lastEntry != null,
+                    onClick = {
+                        val log = CrashLog.read(context)?.takeLast(50_000) ?: ""
+                        val send = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_SUBJECT, "Leklaro Recorder crash log")
+                            putExtra(Intent.EXTRA_TEXT, log)
+                        }
+                        context.startActivity(
+                            Intent.createChooser(send, "Share crash log"))
+                    },
+                ) { Text("Share log") }
+                OutlinedButton(onClick = { refreshKey++ }) { Text("Refresh") }
+                OutlinedButton(
+                    enabled = lastEntry != null,
+                    onClick = {
+                        CrashLog.clear(context)
+                        refreshKey++
+                    },
+                ) { Text("Clear") }
+            }
+            Text(
+                "Stored only on this device (filesDir/crash-log.txt); " +
+                    "nothing is uploaded automatically.",
+                color = LeklaroColors.Muted, fontSize = 12.sp,
+            )
         }
     }
 }
