@@ -39,7 +39,11 @@ import com.bisto.screenrecorder.core.RecorderState
 import com.bisto.screenrecorder.core.RecordingSettings
 import com.bisto.screenrecorder.core.Resolution
 import com.bisto.screenrecorder.library.RecordingsRepository
+import com.bisto.screenrecorder.core.BookmarkStore
+import com.bisto.screenrecorder.overlay.DrawingOverlay
+import com.bisto.screenrecorder.overlay.FacecamOverlay
 import com.bisto.screenrecorder.overlay.OverlayController
+import com.bisto.screenrecorder.video.FrameTee
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -71,6 +75,8 @@ class RecorderService : Service() {
         const val ACTION_RESUME = "com.bisto.screenrecorder.RESUME"
         const val ACTION_STOP = "com.bisto.screenrecorder.STOP"
         const val ACTION_TOGGLE_PAUSE = "com.bisto.screenrecorder.TOGGLE_PAUSE"
+        const val ACTION_SCREENSHOT = "com.bisto.screenrecorder.SCREENSHOT"
+        const val ACTION_BOOKMARK = "com.bisto.screenrecorder.BOOKMARK"
 
         const val EXTRA_RESULT_CODE = "resultCode"
         const val EXTRA_RESULT_DATA = "resultData"
@@ -80,6 +86,7 @@ class RecorderService : Service() {
         const val EXTRA_QUALITY = "quality"
         const val EXTRA_COUNTDOWN = "countdown"
         const val EXTRA_OVERLAY = "overlay"
+        const val EXTRA_FACECAM = "facecam"
         const val EXTRA_MIC_GAIN = "micGain"
         const val EXTRA_INTERNAL_GAIN = "internalGain"
 
@@ -98,6 +105,7 @@ class RecorderService : Service() {
             putExtra(EXTRA_QUALITY, settings.quality.name)
             putExtra(EXTRA_COUNTDOWN, settings.countdownSec)
             putExtra(EXTRA_OVERLAY, settings.overlayEnabled)
+            putExtra(EXTRA_FACECAM, settings.facecamEnabled)
             putExtra(EXTRA_MIC_GAIN, settings.micGain)
             putExtra(EXTRA_INTERNAL_GAIN, settings.internalGain)
         }
@@ -112,6 +120,9 @@ class RecorderService : Service() {
     private var mediaRecorder: MediaRecorder? = null
     private var pipeline: PcmMuxerPipeline? = null
     private var overlay: OverlayController? = null
+    private var drawing: DrawingOverlay? = null
+    private var facecam: FacecamOverlay? = null
+    private var frameTee: FrameTee? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
     private var outputUri: Uri? = null
@@ -164,6 +175,8 @@ class RecorderService : Service() {
             ACTION_PAUSE -> pauseRecording()
             ACTION_RESUME -> resumeRecording()
             ACTION_TOGGLE_PAUSE -> if (paused) resumeRecording() else pauseRecording()
+            ACTION_SCREENSHOT -> takeScreenshot()
+            ACTION_BOOKMARK -> addBookmark()
             ACTION_STOP -> {
                 if (RecorderState.state.value.phase == RecorderPhase.COUNTDOWN) {
                     countdownCancelled = true
@@ -189,6 +202,8 @@ class RecorderService : Service() {
             }
         }
         overlay?.hide()
+        try { drawing?.hide() } catch (_: Throwable) {}
+        try { facecam?.hide() } catch (_: Throwable) {}
         releaseWakeLock()
         super.onDestroy()
     }
@@ -203,6 +218,7 @@ class RecorderService : Service() {
             quality = enumOr(EXTRA_QUALITY, intent, Quality.BALANCED),
             countdownSec = intent.getIntExtra(EXTRA_COUNTDOWN, 0),
             overlayEnabled = intent.getBooleanExtra(EXTRA_OVERLAY, true),
+            facecamEnabled = intent.getBooleanExtra(EXTRA_FACECAM, false),
             micGain = intent.getFloatExtra(EXTRA_MIC_GAIN, 1f),
             internalGain = intent.getFloatExtra(EXTRA_INTERNAL_GAIN, 1f),
         )
@@ -270,10 +286,33 @@ class RecorderService : Service() {
                     startService(actionIntent(this, ACTION_TOGGLE_PAUSE))
                 },
                 onStop = { startService(actionIntent(this, ACTION_STOP)) },
+                onDraw = {
+                    try { drawing?.setDrawingActive(!(drawing?.isActive ?: false)) }
+                    catch (t: Throwable) { CrashLog.logError("Drawing toggle", t, settingsSummary()) }
+                },
+                onScreenshot = { takeScreenshot() },
+                onBookmark = { addBookmark() },
+                onFacecam = { toggleFacecam() },
             ).also {
                 try { it.show() } catch (t: Throwable) {
                     // Overlay is optional; never let it kill a recording.
                     CrashLog.logError("Overlay show", t, settingsSummary())
+                }
+            }
+        }
+        if (settings.overlayEnabled) {
+            // Drawing canvas: annotations visible (and captured) while
+            // inactive touches pass through to the recorded app.
+            try {
+                drawing = DrawingOverlay(this).also { it.show() }
+            } catch (t: Throwable) {
+                CrashLog.logError("DrawingOverlay show", t, settingsSummary())
+            }
+            if (settings.facecamEnabled) {
+                try {
+                    facecam = FacecamOverlay(this).also { it.show() }
+                } catch (t: Throwable) {
+                    CrashLog.logError("FacecamOverlay show", t, settingsSummary())
                 }
             }
         }
@@ -383,11 +422,26 @@ class RecorderService : Service() {
             }
         }
 
+        // GL tee so screenshots can read back a frame (Android 14+ allows
+        // only one VirtualDisplay per consent). Fall back to direct
+        // capture if GL fails — recording must never depend on the tee.
+        val captureSurface = try {
+            FrameTee(width, height, surface) { message ->
+                CrashLog.logMessage("FrameTee", message, settingsSummary())
+            }.also { it.start() }.let { tee ->
+                frameTee = tee
+                tee.inputSurface ?: surface
+            }
+        } catch (t: Throwable) {
+            CrashLog.logError("FrameTee start (direct capture fallback)", t, settingsSummary())
+            frameTee = null
+            surface
+        }
         virtualDisplay = proj.createVirtualDisplay(
             "LeklaroRecorder",
             width, height, metrics.densityDpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            surface, null, null
+            captureSurface, null, null
         ) ?: throw IllegalStateException("Could not create virtual display")
 
         // Start encoders after the display exists so first frames aren't lost.
@@ -477,6 +531,8 @@ class RecorderService : Service() {
             }
             pipeline?.let { success = it.stop() || success }
         } finally {
+            try { frameTee?.stop() } catch (_: Throwable) {}
+            frameTee = null
             mediaRecorder?.release()
             mediaRecorder = null
             pipeline = null
@@ -517,6 +573,94 @@ class RecorderService : Service() {
         stopSelf()
     }
 
+    // ---------------- V2 creator tools ----------------
+
+    private fun toggleFacecam() {
+        try {
+            if (facecam?.isShowing == true) {
+                facecam?.hide()
+                facecam = null
+            } else {
+                facecam = FacecamOverlay(this).also { it.show() }
+            }
+        } catch (t: Throwable) {
+            CrashLog.logError("Facecam toggle", t, settingsSummary())
+            toast("Facecam unavailable: ${t.message}")
+        }
+    }
+
+    private fun addBookmark() {
+        if (!sessionActive) return
+        val at = elapsedMs()
+        try {
+            BookmarkStore.add(this, outputName, at)
+            toast("🔖 Bookmark at ${Format.duration(at)}")
+        } catch (t: Throwable) {
+            CrashLog.logError("Bookmark add", t, settingsSummary())
+        }
+    }
+
+    private fun takeScreenshot() {
+        if (!sessionActive) return
+        val tee = frameTee
+        if (tee == null) {
+            toast("Screenshot unavailable on this device (direct capture mode)")
+            return
+        }
+        try {
+            tee.requestScreenshot { bitmap ->
+                if (bitmap == null) {
+                    toast("Screenshot failed")
+                    return@requestScreenshot
+                }
+                thread(name = "leklaro-screenshot-save") {
+                    try {
+                        val name = saveScreenshot(bitmap)
+                        toast("📷 Saved $name to Pictures/ScreenRecorder")
+                    } catch (t: Throwable) {
+                        CrashLog.logError("Screenshot save", t, settingsSummary())
+                        toast("Screenshot failed: ${t.message}")
+                    } finally {
+                        try { bitmap.recycle() } catch (_: Throwable) {}
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            CrashLog.logError("Screenshot request", t, settingsSummary())
+            toast("Screenshot failed: ${t.message}")
+        }
+    }
+
+    private fun saveScreenshot(bitmap: android.graphics.Bitmap): String {
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val name = "Leklaro_shot_$stamp.png"
+        val values = android.content.ContentValues().apply {
+            put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, name)
+            put(android.provider.MediaStore.Images.Media.MIME_TYPE, "image/png")
+            put(android.provider.MediaStore.Images.Media.RELATIVE_PATH,
+                "Pictures/ScreenRecorder")
+            put(android.provider.MediaStore.Images.Media.IS_PENDING, 1)
+        }
+        val uri = contentResolver.insert(
+            android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            ?: throw IllegalStateException("Could not create image in Pictures/ScreenRecorder")
+        try {
+            contentResolver.openOutputStream(uri)?.use { out ->
+                if (!bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out)) {
+                    throw IllegalStateException("PNG encode failed")
+                }
+            } ?: throw IllegalStateException("Could not open image output")
+            val done = android.content.ContentValues().apply {
+                put(android.provider.MediaStore.Images.Media.IS_PENDING, 0)
+            }
+            contentResolver.update(uri, done, null, null)
+        } catch (t: Throwable) {
+            try { contentResolver.delete(uri, null, null) } catch (_: Throwable) {}
+            throw t
+        }
+        return name
+    }
+
     private fun settingsSummary(): String =
         "audio=${settings.audioSource} res=${settings.resolution} fps=${settings.fps} " +
             "quality=${settings.quality} countdown=${settings.countdownSec} " +
@@ -536,6 +680,8 @@ class RecorderService : Service() {
     }
 
     private fun releaseEncoders() {
+        try { frameTee?.stop() } catch (_: Throwable) {}
+        frameTee = null
         try { mediaRecorder?.release() } catch (_: Throwable) {}
         mediaRecorder = null
         try { pipeline?.stop() } catch (_: Throwable) {}
@@ -559,6 +705,12 @@ class RecorderService : Service() {
         timerThread = null
         overlay?.hide()
         overlay = null
+        try { drawing?.hide() } catch (_: Throwable) {}
+        drawing = null
+        try { facecam?.hide() } catch (_: Throwable) {}
+        facecam = null
+        try { frameTee?.stop() } catch (_: Throwable) {}
+        frameTee = null
         // Encoders may exist if beginEncoding failed part-way (fail() path).
         try { mediaRecorder?.release() } catch (_: Throwable) {}
         mediaRecorder = null
@@ -628,6 +780,11 @@ class RecorderService : Service() {
                     settings.audioSource == AudioSource.BOTH) && micGranted) {
                 types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
             }
+            if (settings.facecamEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                checkSelfPermission(android.Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED) {
+                types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            }
             try {
                 startForeground(NOTIFICATION_ID, notification, types)
             } catch (t: SecurityException) {
@@ -683,6 +840,10 @@ class RecorderService : Service() {
             builder.addAction(0, "Pause", actionPending(ACTION_PAUSE, 1))
         } else if (state.phase == RecorderPhase.PAUSED) {
             builder.addAction(0, "Resume", actionPending(ACTION_RESUME, 2))
+        }
+        if (state.phase == RecorderPhase.RECORDING || state.phase == RecorderPhase.PAUSED) {
+            builder.addAction(0, "📷 Shot", actionPending(ACTION_SCREENSHOT, 4))
+            builder.addAction(0, "🔖 Mark", actionPending(ACTION_BOOKMARK, 5))
         }
         builder.addAction(0, "Stop", actionPending(ACTION_STOP, 3))
         return builder.build()

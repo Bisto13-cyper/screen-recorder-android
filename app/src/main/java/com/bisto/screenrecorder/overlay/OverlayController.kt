@@ -31,6 +31,10 @@ class OverlayController(
     private val context: Context,
     private val onPauseResume: () -> Unit,
     private val onStop: () -> Unit,
+    private val onDraw: () -> Unit = {},
+    private val onScreenshot: () -> Unit = {},
+    private val onBookmark: () -> Unit = {},
+    private val onFacecam: () -> Unit = {},
 ) {
     private val windowManager =
         context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
@@ -42,6 +46,7 @@ class OverlayController(
     private var timerView: TextView? = null
     private var pauseButton: Button? = null
     private var expandedPanel: LinearLayout? = null
+    private var toolsPanel: LinearLayout? = null
     private var params: WindowManager.LayoutParams? = null
     private var expanded = false
     private var paused = false
@@ -104,10 +109,29 @@ class OverlayController(
         expandedPanel?.addView(stopButton)
         expandedPanel?.addView(minimiseButton)
 
+        // V2 creator tools row: drawing, screenshot, bookmark, facecam.
+        toolsPanel = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            visibility = View.GONE
+            setPadding(0, dp(4), 0, 0)
+        }
+        fun toolButton(label: String, action: () -> Unit) = Button(context).apply {
+            text = label
+            textSize = 12f
+            setOnClickListener {
+                try { action() } catch (_: Throwable) {}
+            }
+        }
+        toolsPanel?.addView(toolButton("✏ Draw") { onDraw() })
+        toolsPanel?.addView(toolButton("📷 Shot") { onScreenshot() })
+        toolsPanel?.addView(toolButton("🔖 Mark") { onBookmark() })
+        toolsPanel?.addView(toolButton("🎥 Face") { onFacecam() })
+
         val container = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             addView(bubble)
             addView(expandedPanel)
+            addView(toolsPanel)
         }
         root = container
 
@@ -173,6 +197,7 @@ class OverlayController(
     private fun setExpanded(value: Boolean) {
         expanded = value
         expandedPanel?.visibility = if (value) View.VISIBLE else View.GONE
+        toolsPanel?.visibility = if (value) View.VISIBLE else View.GONE
     }
 
     fun update(elapsedMs: Long, isPaused: Boolean, countdownLeftSec: Int = 0) {
@@ -201,6 +226,7 @@ class OverlayController(
         timerView = null
         pauseButton = null
         expandedPanel = null
+        toolsPanel = null
         params = null
         expanded = false
     }

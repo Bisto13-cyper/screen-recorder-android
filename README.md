@@ -13,7 +13,7 @@ Record gaming, tutorials, presentations — with microphone, internal
 > and no uploading: the app has **no INTERNET permission** and recordings
 > stay on the device in `Movies/ScreenRecorder`.
 
-## Features (V1)
+## Features (V1 + V2 Creator Tools, 1.1.0)
 
 - **Modes:** Gaming (60 fps, internal audio, high quality), Tutorial
   (internal + mic, crisp), Presentation (mic, balanced), Silent.
@@ -31,6 +31,28 @@ Record gaming, tutorials, presentations — with microphone, internal
   duration/size/date, play, share, delete, search, sort.
 - **Settings:** defaults, mix gains, overlay toggle, permission status
   with explanations, mic level test, free-storage + size estimate.
+- **✏ Drawing while recording (V2):** bubble → ✏ Draw opens a toolbar
+  (pen, arrow, circle, eraser, 5 colours, thickness, undo/redo, clear,
+  hide/show annotations, Done). Annotations are burned into the video;
+  when drawing is off, touches pass through to the recorded app.
+- **📷 Screenshot during recording (V2):** bubble 📷 Shot or the
+  notification action saves a PNG to `Pictures/ScreenRecorder`. Uses a
+  GL frame-tee (Android 14+ allows only one VirtualDisplay per consent);
+  if GL is unavailable recording falls back to direct capture and
+  screenshots are disabled with a message.
+- **🎥 Facecam (V2):** optional front-camera overlay window (draggable,
+  resize, circle/rect frame), burned into the recording. Enable in
+  Settings or toggle from the bubble. Needs camera permission.
+- **🔖 Bookmarks (V2):** bubble 🔖 Mark or notification action drops a
+  marker; bookmarks are stored in an app-private sidecar and shown in
+  the editor (tap to seek).
+- **Editor (V2):** from Library → Edit: preview with seek, trim
+  start/end and export a trimmed copy (sample copy, no re-encode;
+  start is keyframe-bound so the clip may begin up to one GOP early),
+  extract a frame as PNG, rotate-by-metadata copy. Originals are
+  always preserved.
+- **Library (V2):** favourites (★ filter), rename, multi-select
+  share/delete.
 
 ## Build
 
@@ -137,7 +159,7 @@ Key files:
 No `INTERNET`, no storage permission (MediaStore on API 29+), no
 accessibility service, no device-admin tricks.
 
-## Limitations (V1, honest list)
+## Limitations (honest list)
 
 - **Compile-verified, not yet device-verified** in this environment (no
   emulator/KVM): first real-device run should follow the checklist below.
@@ -145,7 +167,13 @@ accessibility service, no device-admin tricks.
   some devices/OEMs restrict it further.
 - Rotating mid-recording keeps the original encode size (content is
   scaled by the system); aspect can distort on orientation flip.
-- No annotation/drawing, facecam, editing, or GIF export yet (roadmap).
+- Trim start is keyframe-bound (no re-encode); rotate is metadata-only
+  (players ignoring rotation hints show the original orientation).
+- Drawing mode blocks touches to the app beneath until Done (by design);
+  annotations are burned in, not a separate editable layer.
+- Facecam preview orientation/aspect should be verified per device,
+  especially landscape; circle clip can glitch on some OEM ROMs.
+- No GIF export, merge, captions, or touch indicator yet (roadmap).
 - One recording at a time; max practical length bounded by storage
   (wake lock capped at 4 h).
 
@@ -153,10 +181,12 @@ accessibility service, no device-admin tricks.
 
 - **V1 (this):** core recording, modes, mic/internal/both audio,
   overlay + notification controls, countdown, library, QS tile, settings.
-- **V2:** touch indicator, screenshot during recording, annotation
-  overlay, per-app capture polish, storage management.
-- **V3:** trimming/editing, merge, GIF export, captions.
-- **V4:** facecam, scenes/layouts, scheduled recording.
+- **V2 (this, 1.1.0):** drawing annotation, screenshot during recording,
+  facecam, bookmarks, basic editor (trim/frame/rotate), favourites,
+  rename, multi-select.
+- **V3:** touch indicator, merge/split, crop, GIF export, captions,
+  per-app capture polish, storage management.
+- **V4:** scenes/layouts, scheduled recording, advanced audio.
 - **V5:** cloud sync/sharing links, AI highlights/transcription
   (would need an explicit privacy re-design + INTERNET permission).
 
@@ -204,3 +234,13 @@ Common cases:
 8. Rotate during recording; lock screen briefly; take a phone call.
 9. QS tile opens app; tile shows active state while recording.
 10. Delete/share/play from Library; search + sort.
+11. V2 drawing: bubble → ✏ Draw; draw pen/arrow/circle, erase, undo,
+    hide annotations, Done → touches reach the app again; annotations
+    visible in the saved video.
+12. V2 screenshot: 📷 Shot from bubble and from notification → PNG in
+    Pictures/ScreenRecorder; recording continues unaffected.
+13. V2 facecam: enable in Settings, grant camera; drag/resize/shape
+    toggle; facecam visible in saved video; 🎥 Face toggles it off/on.
+14. V2 bookmarks: 🔖 Mark twice; stop; Library → Edit → bookmarks listed,
+    tap seeks. Trim export + extract frame + rotate copy; original intact.
+15. V2 library: ★ favourite + filter, rename, multi-select share/delete.

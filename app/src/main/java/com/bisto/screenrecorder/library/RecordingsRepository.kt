@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import android.util.Size
+import com.bisto.screenrecorder.core.BookmarkStore
 
 data class RecordingItem(
     val uri: Uri,
@@ -36,6 +37,12 @@ class RecordingsRepository(private val context: Context) {
 
     companion object {
         const val RELATIVE_PATH = "Movies/ScreenRecorder"
+        private const val PREFS_NAME = "library_prefs"
+        private const val KEY_FAVORITES = "favorites"
+    }
+
+    private val prefs by lazy {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     }
 
     /** Insert a pending (invisible) item to record into. */
@@ -114,10 +121,92 @@ class RecordingsRepository(private val context: Context) {
     /** Delete one of our own recordings (no extra consent needed for own media). */
     fun delete(uri: Uri): Boolean =
         try {
-            context.contentResolver.delete(uri, null, null) > 0
+            val name = displayName(uri)
+            val deleted = context.contentResolver.delete(uri, null, null) > 0
+            if (deleted && name != null) {
+                // Don't let a future recording with the same name inherit
+                // this one's favorite flag or bookmarks.
+                setFavorite(name, false)
+                BookmarkStore.clear(context, name)
+            }
+            deleted
         } catch (_: Throwable) {
             false
         }
+
+    // ---- Favorites ----
+    // Stored by recording *name*: stable enough across restarts and
+    // MediaStore re-scans, unlike row ids. Renaming inside the app
+    // migrates the flag (see rename); renaming elsewhere orphans it.
+
+    /** Names of all favorited recordings. */
+    fun favorites(): Set<String> = try {
+        // Copy: the set returned by SharedPreferences must not be mutated.
+        prefs.getStringSet(KEY_FAVORITES, emptySet())?.toSet() ?: emptySet()
+    } catch (_: Throwable) {
+        emptySet()
+    }
+
+    fun isFavorite(name: String): Boolean = name in favorites()
+
+    /** Flip the favorite flag for [name]; returns the new state. */
+    fun toggleFavorite(name: String): Boolean {
+        val nowFavorite = !isFavorite(name)
+        setFavorite(name, nowFavorite)
+        return nowFavorite
+    }
+
+    private fun setFavorite(name: String, favorite: Boolean) {
+        try {
+            val updated = favorites().toMutableSet()
+            if (favorite) updated += name else updated -= name
+            prefs.edit().putStringSet(KEY_FAVORITES, updated).apply()
+        } catch (_: Throwable) {
+            // Favorites are best-effort; never crash the library over them.
+        }
+    }
+
+    /**
+     * Rename a recording via MediaStore DISPLAY_NAME. A ".mp4" suffix is
+     * added when missing and path separators are stripped. The favorite
+     * flag and bookmarks follow the new name. Returns false on a blank
+     * name or any MediaStore failure. Note MediaStore may de-duplicate a
+     * colliding name by appending " (1)", in which case the stored name
+     * differs slightly from [newName].
+     */
+    fun rename(uri: Uri, newName: String): Boolean {
+        val cleaned = newName.trim().replace('/', '_').replace('\\', '_')
+        if (cleaned.isBlank()) return false
+        val displayName =
+            if (cleaned.endsWith(".mp4", ignoreCase = true)) cleaned else "$cleaned.mp4"
+        return try {
+            val oldName = displayName(uri)
+            val values = ContentValues().apply {
+                put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
+            }
+            val updated = context.contentResolver.update(uri, values, null, null) > 0
+            if (updated && oldName != null && oldName != displayName) {
+                if (isFavorite(oldName)) {
+                    setFavorite(oldName, false)
+                    setFavorite(displayName, true)
+                }
+                BookmarkStore.renameRecording(context, oldName, displayName)
+            }
+            updated
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun displayName(uri: Uri): String? = try {
+        context.contentResolver.query(
+            uri, arrayOf(MediaStore.Video.Media.DISPLAY_NAME), null, null, null
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) else null
+        }
+    } catch (_: Throwable) {
+        null
+    }
 }
 
 fun List<RecordingItem>.sortedBy(sort: LibrarySort): List<RecordingItem> = when (sort) {

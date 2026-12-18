@@ -43,6 +43,8 @@ import com.bisto.screenrecorder.overlay.OverlayController
 import com.bisto.screenrecorder.service.RecorderService
 import com.bisto.screenrecorder.ui.LeklaroColors
 import com.bisto.screenrecorder.ui.LeklaroTheme
+import com.bisto.screenrecorder.library.RecordingItem
+import com.bisto.screenrecorder.ui.EditorTab
 import com.bisto.screenrecorder.ui.LibraryTab
 import com.bisto.screenrecorder.ui.RecordTab
 import com.bisto.screenrecorder.ui.SettingsTab
@@ -62,6 +64,22 @@ class MainActivity : ComponentActivity() {
     private var settingsState = mutableStateOf(RecordingSettings())
     private var pendingRecordAfterPermissions = false
     private var pendingRecordAfterNotification = false
+    private var pendingRecordAfterCamera = false
+    private var editingItem = mutableStateOf<RecordingItem?>(null)
+
+    private val cameraPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (pendingRecordAfterCamera) {
+                pendingRecordAfterCamera = false
+                if (!granted) {
+                    toast("Camera permission denied — recording without facecam.")
+                    settingsState.value = settingsState.value.copy(facecamEnabled = false)
+                    settingsStore.save(settingsState.value)
+                }
+                continueRecordFlow()
+            }
+            refreshSettingsUi()
+        }
 
     private val micPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -157,7 +175,10 @@ class MainActivity : ComponentActivity() {
                     containerColor = LeklaroColors.Navy,
                 ) { padding ->
                     Column(Modifier.padding(padding)) {
-                        when (tab) {
+                        val editing = editingItem.value
+                        if (editing != null) {
+                            EditorTab(item = editing, onBack = { editingItem.value = null })
+                        } else when (tab) {
                             0 -> RecordTab(
                                 settings = settings,
                                 recorderState = recorderState,
@@ -179,7 +200,8 @@ class MainActivity : ComponentActivity() {
                                 },
                             )
                             1 -> LibraryTab(
-                                refreshKey = recorderState.lastSavedUri)
+                                refreshKey = recorderState.lastSavedUri,
+                                onEdit = { editingItem.value = it })
                             else -> SettingsTab(
                                 settings = settings,
                                 onSettingsChange = { updateSettings(it) },
@@ -255,6 +277,14 @@ class MainActivity : ComponentActivity() {
             ) != PackageManager.PERMISSION_GRANTED) {
             pendingRecordAfterPermissions = true
             micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            return
+        }
+        if (settings.facecamEnabled &&
+            ContextCompat.checkSelfPermission(
+                this, Manifest.permission.CAMERA
+            ) != PackageManager.PERMISSION_GRANTED) {
+            pendingRecordAfterCamera = true
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
             return
         }
         if (settings.overlayEnabled && !OverlayController.canDraw(this)) {

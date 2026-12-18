@@ -64,6 +64,7 @@ data class RecordingSettings(
     val quality: Quality = ModePreset.TUTORIAL.quality,
     val countdownSec: Int = ModePreset.TUTORIAL.countdownSec,
     val overlayEnabled: Boolean = true,
+    val facecamEnabled: Boolean = false,
     val micGain: Float = 1.0f,
     val internalGain: Float = 1.0f,
 ) {
@@ -133,6 +134,7 @@ class SettingsStore(context: Context) {
             quality = enum("quality", Quality.entries.toTypedArray(), d.quality),
             countdownSec = prefs.getInt("countdown", d.countdownSec),
             overlayEnabled = prefs.getBoolean("overlay", d.overlayEnabled),
+            facecamEnabled = prefs.getBoolean("facecam", d.facecamEnabled),
             micGain = prefs.getFloat("micGain", d.micGain),
             internalGain = prefs.getFloat("internalGain", d.internalGain),
         )
@@ -147,6 +149,7 @@ class SettingsStore(context: Context) {
             .putString("quality", s.quality.name)
             .putInt("countdown", s.countdownSec)
             .putBoolean("overlay", s.overlayEnabled)
+            .putBoolean("facecam", s.facecamEnabled)
             .putFloat("micGain", s.micGain)
             .putFloat("internalGain", s.internalGain)
             .apply()
