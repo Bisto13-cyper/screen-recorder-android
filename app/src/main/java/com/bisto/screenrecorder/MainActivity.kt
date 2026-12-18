@@ -1,0 +1,261 @@
+package com.bisto.screenrecorder
+
+import android.Manifest
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import com.bisto.screenrecorder.core.AudioSource
+import com.bisto.screenrecorder.core.RecorderState
+import com.bisto.screenrecorder.core.RecordingSettings
+import com.bisto.screenrecorder.core.SettingsStore
+import com.bisto.screenrecorder.overlay.OverlayController
+import com.bisto.screenrecorder.service.RecorderService
+import com.bisto.screenrecorder.ui.LeklaroColors
+import com.bisto.screenrecorder.ui.LeklaroTheme
+import com.bisto.screenrecorder.ui.LibraryTab
+import com.bisto.screenrecorder.ui.RecordTab
+import com.bisto.screenrecorder.ui.SettingsTab
+
+/**
+ * Single-activity Compose UI: Record / Library / Settings.
+ *
+ * Recording start sequence (consent-first):
+ *  1. runtime permissions for the chosen audio source (+ notifications),
+ *  2. optional overlay permission prompt,
+ *  3. system MediaProjection consent dialog (every session),
+ *  4. RecorderService foreground service with the consent token.
+ */
+class MainActivity : ComponentActivity() {
+
+    private lateinit var settingsStore: SettingsStore
+    private var settingsState = mutableStateOf(RecordingSettings())
+    private var pendingRecordAfterPermissions = false
+    private var pendingRecordAfterNotification = false
+
+    private val micPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted && pendingRecordAfterPermissions) {
+                pendingRecordAfterPermissions = false
+                continueRecordFlow()
+            } else if (!granted && pendingRecordAfterPermissions) {
+                pendingRecordAfterPermissions = false
+                toast("Audio permission is needed for this audio source " +
+                    "(Android requires it for internal audio too). " +
+                    "Pick No audio, or allow it.")
+            }
+            refreshSettingsUi()
+        }
+
+    private val notificationPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+            refreshSettingsUi()
+            // Continue the record flow only after this dialog closes, so the
+            // notification prompt never races the mic prompt / consent dialog.
+            if (pendingRecordAfterNotification) {
+                pendingRecordAfterNotification = false
+                continueRecordFlow()
+            }
+        }
+
+    private val consentLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+                val intent = RecorderService.startIntent(
+                    context = this,
+                    resultCode = result.resultCode,
+                    resultData = result.data!!,
+                    settings = settingsState.value,
+                )
+                ContextCompat.startForegroundService(this, intent)
+            } else {
+                toast("Screen capture cancelled — nothing was recorded.")
+            }
+        }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        settingsStore = SettingsStore(this)
+        settingsState.value = settingsStore.load()
+
+        setContent {
+            LeklaroTheme {
+                val recorderState by RecorderState.state.collectAsState()
+                var tab by remember { mutableIntStateOf(0) }
+                val settings = settingsState.value
+
+                Scaffold(
+                    topBar = { AppBar() },
+                    bottomBar = {
+                        NavigationBar(containerColor = LeklaroColors.Panel) {
+                            NavigationBarItem(
+                                selected = tab == 0,
+                                onClick = { tab = 0 },
+                                icon = { Text("●", color = LeklaroColors.RecordRed) },
+                                label = { Text("Record") },
+                            )
+                            NavigationBarItem(
+                                selected = tab == 1,
+                                onClick = { tab = 1 },
+                                icon = { Text("▦") },
+                                label = { Text("Library") },
+                            )
+                            NavigationBarItem(
+                                selected = tab == 2,
+                                onClick = { tab = 2 },
+                                icon = { Text("⚙") },
+                                label = { Text("Settings") },
+                            )
+                        }
+                    },
+                    containerColor = LeklaroColors.Navy,
+                ) { padding ->
+                    Column(Modifier.padding(padding)) {
+                        when (tab) {
+                            0 -> RecordTab(
+                                settings = settings,
+                                recorderState = recorderState,
+                                onSettingsChange = { updateSettings(it) },
+                                onRecordClick = { beginRecordFlow() },
+                                onPauseResumeClick = {
+                                    startService(RecorderService.actionIntent(
+                                        this@MainActivity,
+                                        RecorderService.ACTION_TOGGLE_PAUSE))
+                                },
+                                onStopClick = {
+                                    startService(RecorderService.actionIntent(
+                                        this@MainActivity,
+                                        RecorderService.ACTION_STOP))
+                                },
+                                onRequestMicPermission = {
+                                    micPermissionLauncher.launch(
+                                        Manifest.permission.RECORD_AUDIO)
+                                },
+                            )
+                            1 -> LibraryTab(
+                                refreshKey = recorderState.lastSavedUri)
+                            else -> SettingsTab(
+                                settings = settings,
+                                onSettingsChange = { updateSettings(it) },
+                                onRequestMicPermission = {
+                                    micPermissionLauncher.launch(
+                                        Manifest.permission.RECORD_AUDIO)
+                                },
+                                onRequestNotificationPermission = {
+                                    if (Build.VERSION.SDK_INT >= 33) {
+                                        notificationPermissionLauncher.launch(
+                                            Manifest.permission.POST_NOTIFICATIONS)
+                                    }
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @OptIn(ExperimentalMaterial3Api::class)
+    @androidx.compose.runtime.Composable
+    private fun AppBar() {
+        TopAppBar(
+            title = {
+                Column {
+                    Text("◆ Leklaro Recorder", fontWeight = FontWeight.Bold,
+                        fontSize = 19.sp, color = MaterialTheme.colorScheme.onSurface)
+                    Text("Ideas, unfolded — on video",
+                        fontSize = 12.sp, color = LeklaroColors.Muted)
+                }
+            },
+            colors = TopAppBarDefaults.topAppBarColors(
+                containerColor = LeklaroColors.Panel),
+        )
+    }
+
+    private fun updateSettings(settings: RecordingSettings) {
+        settingsState.value = settings
+        settingsStore.save(settings)
+    }
+
+    /** Force recomposition after permission changes (reads are not state). */
+    private fun refreshSettingsUi() {
+        settingsState.value = settingsState.value.copy()
+    }
+
+    private fun beginRecordFlow() {
+        // Notifications first, alone: launching this prompt at the same time
+        // as the mic prompt or the consent dialog makes them race on first
+        // run. Recording still works if denied; the flow continues either way.
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(
+                this, Manifest.permission.POST_NOTIFICATIONS
+            ) != PackageManager.PERMISSION_GRANTED) {
+            pendingRecordAfterNotification = true
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            return
+        }
+        continueRecordFlow()
+    }
+
+    private fun continueRecordFlow() {
+        val settings = settingsState.value
+        // RECORD_AUDIO is required for every audio source except NONE:
+        // Android requires it for AudioPlaybackCapture (internal audio)
+        // as well as for the microphone.
+        val needsRecordAudio = settings.audioSource != AudioSource.NONE
+        if (needsRecordAudio &&
+            ContextCompat.checkSelfPermission(
+                this, Manifest.permission.RECORD_AUDIO
+            ) != PackageManager.PERMISSION_GRANTED) {
+            pendingRecordAfterPermissions = true
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            return
+        }
+        if (settings.overlayEnabled && !OverlayController.canDraw(this)) {
+            toast("Floating controls need 'display over other apps'. " +
+                "Grant it, then tap Record again — or turn the overlay off in Settings.")
+            startActivity(Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:$packageName")))
+            return
+        }
+        launchConsent()
+    }
+
+    private fun launchConsent() {
+        val manager = getSystemService(MediaProjectionManager::class.java)
+        consentLauncher.launch(manager.createScreenCaptureIntent())
+    }
+
+    private fun toast(message: String) {
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+    }
+}

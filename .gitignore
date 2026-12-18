@@ -1,0 +1,22 @@
+# Native libraries are built by scripts/build-rust.sh, not committed
+app/src/main/jniLibs/**/*.so
+
+# Rust
+rust/**/target/
+target/
+
+# Gradle / Android
+.gradle/
+build/
+app/build/
+local.properties
+gradle/wrapper/gradle-wrapper.jar
+*.iml
+.idea/
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+.local-maven/
+.kotlin/

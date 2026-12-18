@@ -1,0 +1,5 @@
+# Linker/CC settings for the Android targets are intentionally NOT hard-coded
+# here: NDK paths differ per machine. scripts/build-rust.sh sets
+# CARGO_TARGET_<TRIPLE>_LINKER / CC_<triple> / AR_<triple> from
+# $ANDROID_NDK_HOME for aarch64-linux-android, armv7-linux-androideabi and
+# x86_64-linux-android, then copies the .so files into app/src/main/jniLibs/.

@@ -1,0 +1,8 @@
+<resources>
+    <!-- Leklaro navy; Compose draws everything else. -->
+    <style name="Theme.ScreenRecorder" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#04101F</item>
+        <item name="android:statusBarColor">#04101F</item>
+        <item name="android:navigationBarColor">#04101F</item>
+    </style>
+</resources>

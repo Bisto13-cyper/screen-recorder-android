@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Leklaro Screen Recorder — consent-based recorder.
+
+  Privacy contract (enforced by design, not just policy):
+  * Every recording session starts from the system MediaProjection consent
+    dialog; there is no way to record without the user approving it.
+  * While recording, a persistent foreground-service notification with
+    Pause/Stop actions is always visible, plus an optional floating overlay
+    indicator. There is no hidden/stealth recording mode.
+  * Protected (DRM/secure) content is captured exactly as Android allows —
+    i.e. blacked out by the platform. Nothing here bypasses that.
+  * Recordings are stored locally only (Movies/ScreenRecorder via
+    MediaStore). The app has no INTERNET permission and uploads nothing.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Microphone, only when the user picks a mic audio source. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Foreground service that owns the MediaProjection session. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <!-- Persistent "recording" notification with Pause/Stop. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Optional floating controls bubble (user can turn it off). -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- Keep CPU awake while encoding. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <!-- Deliberately NO android.permission.INTERNET: local-only app. -->
+
+    <uses-feature
+        android:name="android.hardware.microphone"
+        android:required="false" />
+
+    <application
+        android:allowBackup="true"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.ScreenRecorder"
+        tools:targetApi="35">
+
+        <activity
+            android:name=".MainActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!--
+          Recording session owner. Started (as a foreground service) only
+          after the user approves the system screen-capture consent dialog.
+          Types: mediaProjection always; microphone added at runtime only
+          when a mic source is selected.
+        -->
+        <service
+            android:name=".service.RecorderService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection|microphone" />
+
+        <!-- Quick Settings tile: opens the app (recording still needs the
+             in-app consent flow). -->
+        <service
+            android:name=".service.RecorderTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_tile_record"
+            android:label="@string/tile_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.quicksettings.ACTIVE_TILE"
+                android:value="true" />
+        </service>
+    </application>
+</manifest>

@@ -1,0 +1,19 @@
+[package]
+name = "recorder-core"
+version = "0.1.0"
+edition = "2021"
+description = "Native audio/bitrate helpers for the Android screen recorder (JNI: com.bisto.screenrecorder.NativeCore)"
+license = "MIT"
+
+[lib]
+name = "recorder_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jni = "0.21"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = "symbols"

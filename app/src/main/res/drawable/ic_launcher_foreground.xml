@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Folded-planes mark, simplified for the launcher: nested rotated squares
+     (portals) around a glowing core node, Leklaro blue/cyan on navy. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- outer plane -->
+    <path
+        android:pathData="M54,14 L94,54 L54,94 L14,54 Z"
+        android:strokeWidth="5"
+        android:strokeColor="#0B5FA5"
+        android:fillColor="#00000000" />
+    <!-- middle plane -->
+    <path
+        android:pathData="M54,28 L80,54 L54,80 L28,54 Z"
+        android:strokeWidth="5"
+        android:strokeColor="#1288C9"
+        android:fillColor="#00000000" />
+    <!-- inner plane -->
+    <path
+        android:pathData="M54,40 L68,54 L54,68 L40,54 Z"
+        android:strokeWidth="4"
+        android:strokeColor="#22D3EE"
+        android:fillColor="#00000000" />
+    <!-- core node -->
+    <path
+        android:pathData="M54,47 m-7,0 a7,7 0 1,0 14,0 a7,7 0 1,0 -14,0"
+        android:fillColor="#EAF6FF" />
+    <!-- record dot -->
+    <path
+        android:pathData="M82,26 m-6,0 a6,6 0 1,0 12,0 a6,6 0 1,0 -12,0"
+        android:fillColor="#FB7185" />
+</vector>

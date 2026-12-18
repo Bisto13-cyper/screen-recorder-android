@@ -1,0 +1,265 @@
+package com.bisto.screenrecorder.ui
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import com.bisto.screenrecorder.NativeCore
+import com.bisto.screenrecorder.core.AudioSource
+import com.bisto.screenrecorder.core.ModePreset
+import com.bisto.screenrecorder.core.Quality
+import com.bisto.screenrecorder.core.RecordingSettings
+import com.bisto.screenrecorder.core.Resolution
+import com.bisto.screenrecorder.overlay.OverlayController
+
+@Composable
+fun SettingsTab(
+    settings: RecordingSettings,
+    onSettingsChange: (RecordingSettings) -> Unit,
+    onRequestMicPermission: () -> Unit,
+    onRequestNotificationPermission: () -> Unit,
+) {
+    val context = LocalContext.current
+    val micGranted = ContextCompat.checkSelfPermission(
+        context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+    val notificationsGranted = Build.VERSION.SDK_INT < 33 ||
+        ContextCompat.checkSelfPermission(
+            context, Manifest.permission.POST_NOTIFICATIONS
+        ) == PackageManager.PERMISSION_GRANTED
+    val overlayGranted = OverlayController.canDraw(context)
+
+    Column(
+        modifier = Modifier.fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        SectionTitle("Default recording setup")
+        Text(
+            "These defaults are used every time you open the app; " +
+                "you can still change them per recording on the Record tab.",
+            color = LeklaroColors.Muted, fontSize = 13.sp,
+        )
+        ChipRow(
+            label = "Default mode",
+            options = ModePreset.entries.map { it.label },
+            selectedIndex = ModePreset.entries.indexOf(settings.mode),
+        ) { onSettingsChange(settings.applyPreset(ModePreset.entries[it])) }
+        ChipRow(
+            label = "Default audio",
+            options = AudioSource.entries.map { it.label },
+            selectedIndex = AudioSource.entries.indexOf(settings.audioSource),
+        ) { onSettingsChange(settings.copy(audioSource = AudioSource.entries[it])) }
+        ChipRow(
+            label = "Default resolution",
+            options = Resolution.entries.map { it.label },
+            selectedIndex = Resolution.entries.indexOf(settings.resolution),
+        ) { onSettingsChange(settings.copy(resolution = Resolution.entries[it])) }
+        ChipRow(
+            label = "Default frame rate",
+            options = RecordingSettings.FPS_OPTIONS.map { "$it fps" },
+            selectedIndex = RecordingSettings.FPS_OPTIONS.indexOf(settings.fps),
+        ) { onSettingsChange(settings.copy(fps = RecordingSettings.FPS_OPTIONS[it])) }
+        ChipRow(
+            label = "Default quality",
+            options = Quality.entries.map { it.label },
+            selectedIndex = Quality.entries.indexOf(settings.quality),
+        ) { onSettingsChange(settings.copy(quality = Quality.entries[it])) }
+        ChipRow(
+            label = "Countdown",
+            options = RecordingSettings.COUNTDOWN_OPTIONS.map {
+                if (it == 0) "Off" else "${it}s"
+            },
+            selectedIndex = RecordingSettings.COUNTDOWN_OPTIONS.indexOf(settings.countdownSec),
+        ) {
+            onSettingsChange(settings.copy(
+                countdownSec = RecordingSettings.COUNTDOWN_OPTIONS[it]))
+        }
+
+        SectionTitle("Audio mix gains")
+        GainSlider(
+            label = "Microphone gain",
+            value = settings.micGain,
+        ) { onSettingsChange(settings.copy(micGain = it)) }
+        GainSlider(
+            label = "Internal audio gain",
+            value = settings.internalGain,
+        ) { onSettingsChange(settings.copy(internalGain = it)) }
+        Text(
+            "Gains apply when mixing internal + microphone (soft-clipped in the Rust core).",
+            color = LeklaroColors.Muted, fontSize = 12.sp,
+        )
+
+        SectionTitle("Floating controls")
+        Card(colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+            modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Overlay bubble", fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "Draggable timer with Pause/Stop while recording. " +
+                                "The notification controls always stay available.",
+                            color = LeklaroColors.Muted, fontSize = 12.sp,
+                        )
+                    }
+                    Switch(
+                        checked = settings.overlayEnabled,
+                        onCheckedChange = {
+                            onSettingsChange(settings.copy(overlayEnabled = it))
+                        },
+                    )
+                }
+                if (settings.overlayEnabled && !overlayGranted) {
+                    OutlinedButton(onClick = {
+                        val intent = Intent(
+                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:${context.packageName}")
+                        )
+                        context.startActivity(intent)
+                    }) { Text("Allow display over other apps") }
+                }
+            }
+        }
+
+        SectionTitle("Permissions")
+        Card(colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+            modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                PermissionRow(
+                    name = "Microphone",
+                    granted = micGranted,
+                    why = "Only used for mic audio sources and the mic test.",
+                    onRequest = onRequestMicPermission,
+                )
+                PermissionRow(
+                    name = "Notifications",
+                    granted = notificationsGranted,
+                    why = "The persistent recording indicator with Pause/Stop.",
+                    onRequest = onRequestNotificationPermission,
+                )
+                PermissionRow(
+                    name = "Display over other apps",
+                    granted = overlayGranted,
+                    why = "Optional floating controls bubble.",
+                    onRequest = {
+                        val intent = Intent(
+                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:${context.packageName}")
+                        )
+                        context.startActivity(intent)
+                    },
+                )
+                Text(
+                    "Screen capture itself is approved per session in Android's " +
+                        "own dialog — it is not a standing permission.",
+                    color = LeklaroColors.Muted, fontSize = 12.sp,
+                )
+            }
+        }
+
+        SectionTitle("Privacy")
+        Card(colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+            modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("• Local only: this app has no internet permission and uploads nothing.")
+                Text("• Recordings save to Movies/ScreenRecorder; delete them any time from Library or your gallery.")
+                Text("• Recording is always visible: system consent dialog, persistent notification, optional overlay bubble.")
+                Text("• Internal audio follows Android's playback-capture rules; apps that opt out stay silent.")
+            }
+        }
+
+        SectionTitle("About")
+        Card(colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+            modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("Leklaro Recorder 1.0.0", fontWeight = FontWeight.SemiBold)
+                Text(
+                    if (NativeCore.isNativeLoaded)
+                        "Rust recorder-core: loaded (native audio mixing)"
+                    else
+                        "Rust recorder-core: not loaded (Kotlin fallback active)",
+                    color = LeklaroColors.Muted, fontSize = 13.sp,
+                )
+                Text("Kotlin + Compose • Rust audio core • MediaProjection",
+                    color = LeklaroColors.Muted, fontSize = 13.sp)
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+    }
+}
+
+@Composable
+private fun GainSlider(label: String, value: Float, onChange: (Float) -> Unit) {
+    Column {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(label, color = LeklaroColors.Muted, fontSize = 13.sp)
+            Text("%.2f×".format(value), fontSize = 13.sp)
+        }
+        Slider(
+            value = value,
+            onValueChange = onChange,
+            valueRange = 0f..2f,
+            steps = 39,
+        )
+    }
+}
+
+@Composable
+private fun PermissionRow(
+    name: String,
+    granted: Boolean,
+    why: String,
+    onRequest: () -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                "$name — ${if (granted) "allowed ✓" else "not allowed"}",
+                fontWeight = FontWeight.SemiBold,
+                color = if (granted) LeklaroColors.Success else LeklaroColors.Warning,
+            )
+            Text(why, color = LeklaroColors.Muted, fontSize = 12.sp)
+        }
+        if (!granted) {
+            OutlinedButton(onClick = onRequest) { Text("Allow") }
+        }
+    }
+}

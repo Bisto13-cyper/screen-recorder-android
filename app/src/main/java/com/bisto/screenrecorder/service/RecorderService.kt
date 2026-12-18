@@ -1,0 +1,624 @@
+package com.bisto.screenrecorder.service
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.MediaRecorder
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.os.Build
+import android.os.IBinder
+import android.os.ParcelFileDescriptor
+import android.os.PowerManager
+import android.os.SystemClock
+import android.util.DisplayMetrics
+import android.util.Log
+import android.view.WindowManager
+import android.widget.Toast
+import androidx.core.app.NotificationCompat
+import com.bisto.screenrecorder.MainActivity
+import com.bisto.screenrecorder.R
+import com.bisto.screenrecorder.audio.PcmMuxerPipeline
+import com.bisto.screenrecorder.core.AudioSource
+import com.bisto.screenrecorder.core.Format
+import com.bisto.screenrecorder.core.Quality
+import com.bisto.screenrecorder.core.RecorderPhase
+import com.bisto.screenrecorder.core.RecorderState
+import com.bisto.screenrecorder.core.RecordingSettings
+import com.bisto.screenrecorder.core.Resolution
+import com.bisto.screenrecorder.library.RecordingsRepository
+import com.bisto.screenrecorder.overlay.OverlayController
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.concurrent.thread
+
+/**
+ * Owns one recording session.
+ *
+ * Consent flow: MainActivity shows the system MediaProjection dialog; only
+ * on approval does it start this service with the result token. The service
+ * immediately goes foreground with a persistent notification (Pause/Stop),
+ * then creates the projection. Recording is therefore always visible and
+ * always user-approved; there is no background/hidden start path.
+ *
+ * Two encode paths:
+ *  - NONE / MICROPHONE audio  -> MediaRecorder (H.264 + AAC, MP4)
+ *  - INTERNAL / BOTH audio    -> PcmMuxerPipeline (MediaCodec + MediaMuxer,
+ *                                playback capture mixed in Rust)
+ */
+class RecorderService : Service() {
+
+    companion object {
+        private const val TAG = "RecorderService"
+        private const val CHANNEL_ID = "recording"
+        private const val NOTIFICATION_ID = 1001
+
+        const val ACTION_START = "com.bisto.screenrecorder.START"
+        const val ACTION_PAUSE = "com.bisto.screenrecorder.PAUSE"
+        const val ACTION_RESUME = "com.bisto.screenrecorder.RESUME"
+        const val ACTION_STOP = "com.bisto.screenrecorder.STOP"
+        const val ACTION_TOGGLE_PAUSE = "com.bisto.screenrecorder.TOGGLE_PAUSE"
+
+        const val EXTRA_RESULT_CODE = "resultCode"
+        const val EXTRA_RESULT_DATA = "resultData"
+        const val EXTRA_AUDIO = "audio"
+        const val EXTRA_RESOLUTION = "resolution"
+        const val EXTRA_FPS = "fps"
+        const val EXTRA_QUALITY = "quality"
+        const val EXTRA_COUNTDOWN = "countdown"
+        const val EXTRA_OVERLAY = "overlay"
+        const val EXTRA_MIC_GAIN = "micGain"
+        const val EXTRA_INTERNAL_GAIN = "internalGain"
+
+        fun startIntent(
+            context: Context,
+            resultCode: Int,
+            resultData: Intent,
+            settings: RecordingSettings,
+        ): Intent = Intent(context, RecorderService::class.java).apply {
+            action = ACTION_START
+            putExtra(EXTRA_RESULT_CODE, resultCode)
+            putExtra(EXTRA_RESULT_DATA, resultData)
+            putExtra(EXTRA_AUDIO, settings.audioSource.name)
+            putExtra(EXTRA_RESOLUTION, settings.resolution.name)
+            putExtra(EXTRA_FPS, settings.fps)
+            putExtra(EXTRA_QUALITY, settings.quality.name)
+            putExtra(EXTRA_COUNTDOWN, settings.countdownSec)
+            putExtra(EXTRA_OVERLAY, settings.overlayEnabled)
+            putExtra(EXTRA_MIC_GAIN, settings.micGain)
+            putExtra(EXTRA_INTERNAL_GAIN, settings.internalGain)
+        }
+
+        fun actionIntent(context: Context, action: String): Intent =
+            Intent(context, RecorderService::class.java).setAction(action)
+    }
+
+    private var settings: RecordingSettings = RecordingSettings()
+    private var projection: MediaProjection? = null
+    private var virtualDisplay: VirtualDisplay? = null
+    private var mediaRecorder: MediaRecorder? = null
+    private var pipeline: PcmMuxerPipeline? = null
+    private var overlay: OverlayController? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+
+    private var outputUri: Uri? = null
+    private var outputName: String = ""
+    private var outputFd: ParcelFileDescriptor? = null
+
+    @Volatile private var sessionActive = false
+    @Volatile private var paused = false
+    @Volatile private var recordingStartedAtMs = 0L
+    @Volatile private var pausedAccumulatedMs = 0L
+    @Volatile private var pauseStartedAtMs = 0L
+    @Volatile private var countdownCancelled = false
+    private var timerThread: Thread? = null
+
+    private val projectionCallback = object : MediaProjection.Callback() {
+        override fun onStop() {
+            // System revoked the projection (user stopped it from system UI,
+            // another capture started, etc.) — finalise what we have.
+            Log.i(TAG, "MediaProjection stopped by system")
+            if (sessionActive) {
+                stopRecording(reason = "Screen capture was stopped by the system")
+            }
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_START -> {
+                if (sessionActive) {
+                    Log.w(TAG, "START while already recording; ignoring")
+                } else {
+                    startSession(intent)
+                }
+            }
+            ACTION_PAUSE -> pauseRecording()
+            ACTION_RESUME -> resumeRecording()
+            ACTION_TOGGLE_PAUSE -> if (paused) resumeRecording() else pauseRecording()
+            ACTION_STOP -> {
+                if (RecorderState.state.value.phase == RecorderPhase.COUNTDOWN) {
+                    countdownCancelled = true
+                    sessionActive = false
+                    cleanupSession(deleteOutput = true)
+                    RecorderState.reset()
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                } else {
+                    stopRecording()
+                }
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        if (sessionActive) {
+            // Service is going away (e.g. system kill): best-effort finalise.
+            try {
+                stopRecording()
+            } catch (t: Throwable) {
+                Log.e(TAG, "stop on destroy failed", t)
+            }
+        }
+        overlay?.hide()
+        releaseWakeLock()
+        super.onDestroy()
+    }
+
+    // ---------------- session lifecycle ----------------
+
+    private fun startSession(intent: Intent) {
+        settings = RecordingSettings(
+            audioSource = enumOr(EXTRA_AUDIO, intent, AudioSource.NONE),
+            resolution = enumOr(EXTRA_RESOLUTION, intent, Resolution.P1080),
+            fps = intent.getIntExtra(EXTRA_FPS, 30),
+            quality = enumOr(EXTRA_QUALITY, intent, Quality.BALANCED),
+            countdownSec = intent.getIntExtra(EXTRA_COUNTDOWN, 0),
+            overlayEnabled = intent.getBooleanExtra(EXTRA_OVERLAY, true),
+            micGain = intent.getFloatExtra(EXTRA_MIC_GAIN, 1f),
+            internalGain = intent.getFloatExtra(EXTRA_INTERNAL_GAIN, 1f),
+        )
+        val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
+        @Suppress("DEPRECATION")
+        val resultData: Intent? = intent.getParcelableExtra(EXTRA_RESULT_DATA)
+        if (resultData == null) {
+            fail("Missing screen-capture consent result")
+            return
+        }
+
+        sessionActive = true
+        paused = false
+        pausedAccumulatedMs = 0
+        countdownCancelled = false
+        RecorderState.update {
+            it.copy(
+                phase = if (settings.countdownSec > 0) RecorderPhase.COUNTDOWN
+                else RecorderPhase.RECORDING,
+                elapsedMs = 0,
+                countdownLeftSec = settings.countdownSec,
+                audioSource = settings.audioSource,
+                errorMessage = null,
+            )
+        }
+
+        createNotificationChannel()
+        startForegroundWithTypes()
+
+        val manager = getSystemService(MediaProjectionManager::class.java)
+        projection = try {
+            manager.getMediaProjection(resultCode, resultData)
+        } catch (t: Throwable) {
+            fail("Could not start screen capture: ${t.message}")
+            return
+        }
+        projection?.registerCallback(projectionCallback, null)
+
+        if (settings.overlayEnabled) {
+            overlay = OverlayController(
+                context = this,
+                onPauseResume = {
+                    startService(actionIntent(this, ACTION_TOGGLE_PAUSE))
+                },
+                onStop = { startService(actionIntent(this, ACTION_STOP)) },
+            ).also { it.show() }
+        }
+        acquireWakeLock()
+
+        // Countdown runs off the main thread; encoding starts afterwards.
+        thread(name = "leklaro-countdown") {
+            var left = settings.countdownSec
+            while (left > 0 && !countdownCancelled) {
+                RecorderState.update { it.copy(countdownLeftSec = left) }
+                overlay?.update(0, false, countdownLeftSec = left)
+                updateNotification()
+                Thread.sleep(1000)
+                left--
+            }
+            if (countdownCancelled || !sessionActive) return@thread
+            RecorderState.update {
+                it.copy(phase = RecorderPhase.RECORDING, countdownLeftSec = 0)
+            }
+            try {
+                beginEncoding()
+                recordingStartedAtMs = SystemClock.elapsedRealtime()
+                startTimer()
+                updateNotification()
+            } catch (t: Throwable) {
+                Log.e(TAG, "beginEncoding failed", t)
+                fail(t.message ?: "Recording failed to start")
+            }
+        }
+    }
+
+    private fun beginEncoding() {
+        val proj = projection ?: throw IllegalStateException("No MediaProjection")
+        val metrics = displayMetrics()
+        val (width, height) = settings.encodeSize(metrics.widthPixels, metrics.heightPixels)
+        val bitrate = settings.videoBitrate(width, height)
+
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        outputName = "Leklaro_$stamp.mp4"
+        val repository = RecordingsRepository(this)
+        outputUri = repository.createPendingRecording(outputName)
+            ?: throw IllegalStateException("Could not create output file in Movies/ScreenRecorder")
+        outputFd = contentResolver.openFileDescriptor(outputUri!!, "w")
+            ?: throw IllegalStateException("Could not open output file")
+
+        val surface = when (settings.audioSource) {
+            AudioSource.NONE, AudioSource.MICROPHONE -> {
+                mediaRecorder = buildMediaRecorder(width, height, bitrate)
+                mediaRecorder!!.surface
+            }
+            AudioSource.INTERNAL, AudioSource.BOTH -> {
+                pipeline = PcmMuxerPipeline(
+                    settings = settings,
+                    projection = proj,
+                    width = width,
+                    height = height,
+                    videoBitrate = bitrate,
+                    outputFd = outputFd!!.fileDescriptor,
+                    onError = { message ->
+                        Log.e(TAG, message)
+                        stopRecording(reason = message)
+                    },
+                ).also { it.prepare() }
+                pipeline!!.inputSurface
+                    ?: throw IllegalStateException("Encoder surface unavailable")
+            }
+        }
+
+        virtualDisplay = proj.createVirtualDisplay(
+            "LeklaroRecorder",
+            width, height, metrics.densityDpi,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            surface, null, null
+        ) ?: throw IllegalStateException("Could not create virtual display")
+
+        // Start encoders after the display exists so first frames aren't lost.
+        mediaRecorder?.start()
+        pipeline?.start()
+        Log.i(TAG, "Recording ${width}x$height @${settings.fps}fps " +
+            "${settings.audioSource} -> $outputName")
+    }
+
+    private fun buildMediaRecorder(width: Int, height: Int, bitrate: Int): MediaRecorder {
+        val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            MediaRecorder(this)
+        } else {
+            @Suppress("DEPRECATION") MediaRecorder()
+        }
+        recorder.apply {
+            if (settings.audioSource == AudioSource.MICROPHONE) {
+                setAudioSource(MediaRecorder.AudioSource.MIC)
+            }
+            setVideoSource(MediaRecorder.VideoSource.SURFACE)
+            setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            setOutputFile(outputFd!!.fileDescriptor)
+            setVideoSize(width, height)
+            setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+            setVideoEncodingBitRate(bitrate)
+            setVideoFrameRate(settings.fps)
+            if (settings.audioSource == AudioSource.MICROPHONE) {
+                setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                setAudioEncodingBitRate(RecordingSettings.AUDIO_BITRATE)
+                setAudioSamplingRate(RecordingSettings.AUDIO_SAMPLE_RATE)
+                setAudioChannels(1)
+            }
+            setOrientationHint(currentOrientationHint())
+            prepare()
+        }
+        return recorder
+    }
+
+    private fun pauseRecording() {
+        if (!sessionActive || paused) return
+        if (RecorderState.state.value.phase != RecorderPhase.RECORDING) return
+        try {
+            mediaRecorder?.pause()
+            pipeline?.pause()
+        } catch (t: Throwable) {
+            Log.w(TAG, "pause failed", t)
+            return
+        }
+        paused = true
+        pauseStartedAtMs = SystemClock.elapsedRealtime()
+        RecorderState.update { it.copy(phase = RecorderPhase.PAUSED) }
+        updateNotification()
+        overlay?.update(elapsedMs(), isPaused = true)
+    }
+
+    private fun resumeRecording() {
+        if (!sessionActive || !paused) return
+        try {
+            mediaRecorder?.resume()
+            pipeline?.resume()
+        } catch (t: Throwable) {
+            Log.w(TAG, "resume failed", t)
+            return
+        }
+        pausedAccumulatedMs += SystemClock.elapsedRealtime() - pauseStartedAtMs
+        paused = false
+        RecorderState.update { it.copy(phase = RecorderPhase.RECORDING) }
+        updateNotification()
+    }
+
+    @Synchronized
+    private fun stopRecording(reason: String? = null) {
+        if (!sessionActive) return
+        sessionActive = false
+        RecorderState.update { it.copy(phase = RecorderPhase.STOPPING) }
+
+        var success = false
+        try {
+            mediaRecorder?.let { recorder ->
+                try {
+                    recorder.stop()
+                    success = true
+                } catch (t: Throwable) {
+                    // Too-short recordings throw here; file is unusable.
+                    Log.w(TAG, "MediaRecorder.stop failed (too short?)", t)
+                }
+            }
+            pipeline?.let { success = it.stop() || success }
+        } finally {
+            mediaRecorder?.release()
+            mediaRecorder = null
+            pipeline = null
+        }
+
+        val uri = outputUri
+        val name = outputName
+        cleanupSession(deleteOutput = !success)
+
+        if (success && uri != null) {
+            RecordingsRepository(this).publishRecording(uri)
+            RecorderState.update {
+                it.copy(
+                    phase = RecorderPhase.IDLE,
+                    elapsedMs = 0,
+                    lastSavedUri = uri,
+                    lastSavedName = name,
+                    errorMessage = reason,
+                )
+            }
+            toast("Saved $name to Movies/ScreenRecorder")
+        } else {
+            RecorderState.update {
+                it.copy(
+                    phase = RecorderPhase.ERROR,
+                    elapsedMs = 0,
+                    errorMessage = reason
+                        ?: "Recording was too short or failed; nothing was saved.",
+                )
+            }
+            toast("Recording failed — nothing saved")
+        }
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    private fun fail(message: String) {
+        Log.e(TAG, message)
+        sessionActive = false
+        cleanupSession(deleteOutput = true)
+        RecorderState.update {
+            it.copy(phase = RecorderPhase.ERROR, errorMessage = message, elapsedMs = 0)
+        }
+        toast(message)
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    /** Release projection/display/overlay/fd; optionally delete partial file. */
+    private fun cleanupSession(deleteOutput: Boolean) {
+        timerThread?.interrupt()
+        timerThread = null
+        overlay?.hide()
+        overlay = null
+        try { virtualDisplay?.release() } catch (_: Throwable) {}
+        virtualDisplay = null
+        projection?.let {
+            try { it.unregisterCallback(projectionCallback) } catch (_: Throwable) {}
+            try { it.stop() } catch (_: Throwable) {}
+        }
+        projection = null
+        try { outputFd?.close() } catch (_: Throwable) {}
+        outputFd = null
+        if (deleteOutput) {
+            outputUri?.let { uri ->
+                try { contentResolver.delete(uri, null, null) } catch (_: Throwable) {}
+            }
+        }
+        outputUri = null
+        releaseWakeLock()
+    }
+
+    // ---------------- timer / notification / overlay ----------------
+
+    private fun elapsedMs(): Long {
+        if (recordingStartedAtMs == 0L) return 0
+        val now = SystemClock.elapsedRealtime()
+        val pausedNow = if (paused) now - pauseStartedAtMs else 0
+        return (now - recordingStartedAtMs - pausedAccumulatedMs - pausedNow)
+            .coerceAtLeast(0)
+    }
+
+    private fun startTimer() {
+        timerThread?.interrupt()
+        timerThread = thread(name = "leklaro-timer", isDaemon = true) {
+            var lastNotificationSec = -1L
+            while (sessionActive && !Thread.currentThread().isInterrupted) {
+                val elapsed = elapsedMs()
+                RecorderState.update { it.copy(elapsedMs = elapsed) }
+                overlay?.update(elapsed, paused)
+                val sec = elapsed / 1000
+                if (sec != lastNotificationSec) {
+                    lastNotificationSec = sec
+                    updateNotification()
+                }
+                try {
+                    Thread.sleep(250)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+        }
+    }
+
+    private fun startForegroundWithTypes() {
+        val notification = buildNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            if (settings.audioSource == AudioSource.MICROPHONE ||
+                settings.audioSource == AudioSource.BOTH) {
+                types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            }
+            startForeground(NOTIFICATION_ID, notification, types)
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun updateNotification() {
+        if (!sessionActive) return
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.notify(NOTIFICATION_ID, buildNotification())
+    }
+
+    private fun buildNotification(): Notification {
+        val state = RecorderState.state.value
+        val openApp = PendingIntent.getActivity(
+            this, 0,
+            Intent(this, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        fun actionPending(action: String, requestCode: Int): PendingIntent =
+            PendingIntent.getService(
+                this, requestCode, actionIntent(this, action),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+        val title = when (state.phase) {
+            RecorderPhase.COUNTDOWN -> "Recording starts in ${state.countdownLeftSec}…"
+            RecorderPhase.PAUSED -> "⏸ Paused — ${Format.duration(elapsedMs())}"
+            else -> "● Recording — ${Format.duration(elapsedMs())}"
+        }
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_tile_record)
+            .setContentTitle(title)
+            .setContentText("Leklaro Recorder • ${settings.audioSource.label}")
+            .setContentIntent(openApp)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+        if (state.phase == RecorderPhase.RECORDING) {
+            builder.addAction(0, "Pause", actionPending(ACTION_PAUSE, 1))
+        } else if (state.phase == RecorderPhase.PAUSED) {
+            builder.addAction(0, "Resume", actionPending(ACTION_RESUME, 2))
+        }
+        builder.addAction(0, "Stop", actionPending(ACTION_STOP, 3))
+        return builder.build()
+    }
+
+    private fun createNotificationChannel() {
+        val manager = getSystemService(NotificationManager::class.java)
+        if (manager.getNotificationChannel(CHANNEL_ID) == null) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                getString(R.string.notification_channel_name),
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = getString(R.string.notification_channel_desc)
+                setShowBadge(false)
+            }
+            manager.createNotificationChannel(channel)
+        }
+    }
+
+    // ---------------- helpers ----------------
+
+    private inline fun <reified T : Enum<T>> enumOr(
+        key: String, intent: Intent, fallback: T
+    ): T = enumValues<T>().firstOrNull { it.name == intent.getStringExtra(key) } ?: fallback
+
+    private fun displayMetrics(): DisplayMetrics {
+        val wm = getSystemService(WindowManager::class.java)
+        val metrics = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        wm.defaultDisplay.getRealMetrics(metrics)
+        return metrics
+    }
+
+    private fun currentOrientationHint(): Int {
+        val rotation = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display?.rotation ?: android.view.Surface.ROTATION_0
+        } else {
+            @Suppress("DEPRECATION")
+            (getSystemService(WindowManager::class.java)).defaultDisplay.rotation
+        }
+        return when (rotation) {
+            android.view.Surface.ROTATION_90 -> 90
+            android.view.Surface.ROTATION_180 -> 180
+            android.view.Surface.ROTATION_270 -> 270
+            else -> 0
+        }
+    }
+
+    private fun acquireWakeLock() {
+        val pm = getSystemService(PowerManager::class.java)
+        wakeLock = pm.newWakeLock(
+            PowerManager.PARTIAL_WAKE_LOCK, "LeklaroRecorder::recording"
+        ).apply {
+            setReferenceCounted(false)
+            acquire(4 * 60 * 60 * 1000L) // 4h safety cap
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (_: Throwable) {}
+        wakeLock = null
+    }
+
+    private fun toast(message: String) {
+        // Toasts from a service need the main thread.
+        android.os.Handler(mainLooper).post {
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        }
+    }
+}
