@@ -10,6 +10,8 @@ import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.NoiseSuppressor
 import android.media.projection.MediaProjection
 import android.os.Bundle
 import android.util.Log
@@ -54,8 +56,7 @@ class PcmMuxerPipeline(
 ) {
     companion object {
         private const val TAG = "PcmMuxerPipeline"
-        private const val SAMPLE_RATE = RecordingSettings.AUDIO_SAMPLE_RATE
-        private const val CHANNELS = 2
+        private const val CHANNELS = 2 // internal mixing is always stereo
         private const val CHUNK_FRAMES = 1024
     }
 
@@ -64,6 +65,10 @@ class PcmMuxerPipeline(
     private var muxer: MediaMuxer? = null
     private var micRecord: AudioRecord? = null
     private var internalRecord: AudioRecord? = null
+    private val sampleRate: Int = settings.audioSampleRate
+    private val outChannels: Int = settings.audioChannels.coerceIn(1, 2)
+    private var noiseSuppressor: NoiseSuppressor? = null
+    private var echoCanceler: AcousticEchoCanceler? = null
     private var micChannels = 1
     private var internalChannels = 2
 
@@ -130,11 +135,11 @@ class PcmMuxerPipeline(
         }
 
         val audioFormat = MediaFormat.createAudioFormat(
-            MediaFormat.MIMETYPE_AUDIO_AAC, SAMPLE_RATE, CHANNELS
+            MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, outChannels
         ).apply {
             setInteger(MediaFormat.KEY_AAC_PROFILE,
                 MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-            setInteger(MediaFormat.KEY_BIT_RATE, RecordingSettings.AUDIO_BITRATE)
+            setInteger(MediaFormat.KEY_BIT_RATE, settings.audioBitrate)
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16 * 1024)
         }
         audioCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).apply {
@@ -163,10 +168,10 @@ class PcmMuxerPipeline(
             val mask = if (channels == 2) AudioFormat.CHANNEL_IN_STEREO
             else AudioFormat.CHANNEL_IN_MONO
             val minBuf = AudioRecord.getMinBufferSize(
-                SAMPLE_RATE, mask, AudioFormat.ENCODING_PCM_16BIT)
+                sampleRate, mask, AudioFormat.ENCODING_PCM_16BIT)
             if (minBuf <= 0) continue
             val record = AudioRecord(
-                MediaRecorder.AudioSource.MIC, SAMPLE_RATE, mask,
+                MediaRecorder.AudioSource.MIC, sampleRate, mask,
                 AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf, CHUNK_FRAMES * 2 * channels * 4)
             )
             if (record.state == AudioRecord.STATE_INITIALIZED) {
@@ -191,11 +196,11 @@ class PcmMuxerPipeline(
             val mask = if (channels == 2) AudioFormat.CHANNEL_IN_STEREO
             else AudioFormat.CHANNEL_IN_MONO
             val minBuf = AudioRecord.getMinBufferSize(
-                SAMPLE_RATE, mask, AudioFormat.ENCODING_PCM_16BIT)
+                sampleRate, mask, AudioFormat.ENCODING_PCM_16BIT)
             if (minBuf <= 0) continue
             val format = AudioFormat.Builder()
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                .setSampleRate(SAMPLE_RATE)
+                .setSampleRate(sampleRate)
                 .setChannelMask(mask)
                 .build()
             val record = AudioRecord.Builder()
@@ -224,6 +229,22 @@ class PcmMuxerPipeline(
                 record.startRecording()
                 check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                     "Microphone failed to start (permission revoked or in use?)"
+                }
+            }
+            // V3 advanced audio: hardware effects on the mic session.
+            // Availability is device-dependent; failure is non-fatal.
+            micRecord?.let { record ->
+                try {
+                    if (settings.noiseSuppression && NoiseSuppressor.isAvailable()) {
+                        noiseSuppressor = NoiseSuppressor.create(record.audioSessionId)
+                            ?.apply { enabled = true }
+                    }
+                    if (settings.echoCancellation && AcousticEchoCanceler.isAvailable()) {
+                        echoCanceler = AcousticEchoCanceler.create(record.audioSessionId)
+                            ?.apply { enabled = true }
+                    }
+                } catch (t: Throwable) {
+                    Log.w(TAG, "audio effects unavailable", t)
                 }
             }
             internalRecord?.let { record ->
@@ -293,6 +314,10 @@ class PcmMuxerPipeline(
     }
 
     private fun releaseAll() {
+        try { noiseSuppressor?.release() } catch (_: Throwable) {}
+        noiseSuppressor = null
+        try { echoCanceler?.release() } catch (_: Throwable) {}
+        echoCanceler = null
         listOf(micRecord, internalRecord).forEach {
             try { it?.stop() } catch (_: Throwable) {}
             try { it?.release() } catch (_: Throwable) {}
@@ -386,7 +411,7 @@ class PcmMuxerPipeline(
                     internalStereo != null -> scale(internalStereo, settings.internalGain)
                     else -> ShortArray(CHUNK_FRAMES * CHANNELS) // silence keeps A/V in sync
                 }
-                queueAudioInput(codec, mixed)
+                queueAudioInput(codec, if (outChannels == 1) downmixMono(mixed) else mixed)
                 drainAudioOutput(codec, endOfStream = false)
             }
             // End of stream.
@@ -426,6 +451,15 @@ class PcmMuxerPipeline(
         }
     }
 
+    /** Stereo interleaved -> mono average (V3 mono output option). */
+    private fun downmixMono(stereo: ShortArray): ShortArray {
+        val out = ShortArray(stereo.size / 2)
+        for (i in out.indices) {
+            out[i] = ((stereo[i * 2].toInt() + stereo[i * 2 + 1].toInt()) / 2).toShort()
+        }
+        return out
+    }
+
     private fun scale(samples: ShortArray, gain: Float): ShortArray {
         if (gain == 1.0f) return samples
         return NativeCore.mixPcmSafe(samples, ShortArray(0), gain, 0f)
@@ -443,8 +477,8 @@ class PcmMuxerPipeline(
                 .asShortBuffer().put(pcm, 0, byteCount / 2)
             buffer.put(bytes)
         }
-        val frames = byteCount / 2 / CHANNELS
-        val ptsUs = audioFramesWritten * 1_000_000L / SAMPLE_RATE
+        val frames = byteCount / 2 / outChannels
+        val ptsUs = audioFramesWritten * 1_000_000L / sampleRate
         audioFramesWritten += frames
         codec.queueInputBuffer(
             index, 0, byteCount, ptsUs,

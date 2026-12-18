@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Touch indicator accessibility service configuration.
+
+  Privacy posture (see TouchIndicatorService KDoc for the full story):
+  - canRetrieveWindowContent="true" is REQUIRED by Android to populate
+    AccessibilityEvent.getSource(); without it no tap bounds are available
+    and no ring can be drawn. The code reads ONLY the tapped element's
+    bounds rectangle to position the ripple: it never reads text, content
+    descriptions, or view hierarchies, stores nothing, and ignores every
+    event unless recording. This tradeoff is disclosed in-app and in the
+    service description shown by Android.
+  - No touch exploration, no key-event filtering, no gesture requests:
+    the service observes click / touch-interaction events only and never
+    intercepts or alters input.
+  - Off by default: only the user can enable an accessibility service,
+    in system Settings. The app cannot turn this on.
+  - The service additionally ignores every event unless a recording is
+    actively in progress.
+
+  Requires @string/touch_indicator_description in strings.xml (parent).
+-->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeViewClicked|typeViewLongClicked|typeTouchInteractionStart"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:canRequestFilterKeyEvents="false"
+    android:canRequestTouchExplorationMode="false"
+    android:canRetrieveWindowContent="true"
+    android:description="@string/touch_indicator_description"
+    android:notificationTimeout="50" />

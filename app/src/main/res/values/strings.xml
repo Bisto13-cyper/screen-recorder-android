@@ -3,4 +3,6 @@
     <string name="tile_label">Record screen</string>
     <string name="notification_channel_name">Recording</string>
     <string name="notification_channel_desc">Shown while a recording is in progress, with Pause and Stop actions.</string>
+    <string name="touch_indicator_label">Leklaro touch indicator</string>
+    <string name="touch_indicator_description">Draws a ripple where you tap, only while Leklaro Recorder is recording, so viewers can follow your touches. Android requires window-content access to report where a tap landed; this service uses only the tapped element\'s position to draw the ripple. It never reads text or what you type, stores nothing, and does nothing when you are not recording.</string>
 </resources>

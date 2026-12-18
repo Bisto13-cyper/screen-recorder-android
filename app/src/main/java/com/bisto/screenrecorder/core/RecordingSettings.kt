@@ -56,6 +56,11 @@ enum class ModePreset(
     ),
 }
 
+enum class WatermarkPosition(val label: String) {
+    TOP_LEFT("Top left"), TOP_RIGHT("Top right"),
+    BOTTOM_LEFT("Bottom left"), BOTTOM_RIGHT("Bottom right"),
+}
+
 data class RecordingSettings(
     val mode: ModePreset = ModePreset.TUTORIAL,
     val audioSource: AudioSource = ModePreset.TUTORIAL.audio,
@@ -67,6 +72,29 @@ data class RecordingSettings(
     val facecamEnabled: Boolean = false,
     val micGain: Float = 1.0f,
     val internalGain: Float = 1.0f,
+    // ---- V3 pro workflow ----
+    val touchIndicatorEnabled: Boolean = false,
+    val watermarkEnabled: Boolean = false,
+    val watermarkText: String = "Leklaro",
+    val watermarkPosition: WatermarkPosition = WatermarkPosition.BOTTOM_RIGHT,
+    val watermarkSizeSp: Float = 16f,
+    val watermarkOpacity: Float = 0.85f,
+    val noiseSuppression: Boolean = false,
+    val echoCancellation: Boolean = false,
+    val audioSampleRate: Int = 44_100,
+    val audioBitrate: Int = 128_000,
+    val audioChannels: Int = 2,
+    /** Auto-stop after this many minutes; 0 = off. */
+    val stopAfterMin: Int = 0,
+    /** Delayed start: wait this long before the consent dialog; 0 = off. */
+    val startDelaySec: Int = 0,
+    val shakeToStop: Boolean = false,
+    /** Storage policy (opt-in): delete recordings older than N days; 0=off. */
+    val autoDeleteDays: Int = 0,
+    /** Storage policy (opt-in): keep only newest N recordings; 0=off. */
+    val keepLastN: Int = 0,
+    /** Warn before recording when free space below this many MB; 0=off. */
+    val freeWarnMb: Int = 500,
 ) {
     fun applyPreset(preset: ModePreset): RecordingSettings = copy(
         mode = preset,
@@ -100,6 +128,10 @@ data class RecordingSettings(
     companion object {
         val FPS_OPTIONS = listOf(24, 30, 60)
         val COUNTDOWN_OPTIONS = listOf(0, 3, 5, 10)
+        val SAMPLE_RATE_OPTIONS = listOf(44_100, 48_000)
+        val AUDIO_BITRATE_OPTIONS = listOf(64_000, 128_000, 192_000)
+        val STOP_AFTER_OPTIONS = listOf(0, 5, 15, 30, 60)
+        val START_DELAY_OPTIONS = listOf(0, 10, 30, 60)
         const val AUDIO_BITRATE = 128_000
         const val AUDIO_SAMPLE_RATE = 44_100
 
@@ -137,6 +169,23 @@ class SettingsStore(context: Context) {
             facecamEnabled = prefs.getBoolean("facecam", d.facecamEnabled),
             micGain = prefs.getFloat("micGain", d.micGain),
             internalGain = prefs.getFloat("internalGain", d.internalGain),
+            touchIndicatorEnabled = prefs.getBoolean("touchIndicator", d.touchIndicatorEnabled),
+            watermarkEnabled = prefs.getBoolean("watermark", d.watermarkEnabled),
+            watermarkText = prefs.getString("watermarkText", d.watermarkText) ?: d.watermarkText,
+            watermarkPosition = enum("watermarkPos", WatermarkPosition.entries.toTypedArray(), d.watermarkPosition),
+            watermarkSizeSp = prefs.getFloat("watermarkSize", d.watermarkSizeSp),
+            watermarkOpacity = prefs.getFloat("watermarkOpacity", d.watermarkOpacity),
+            noiseSuppression = prefs.getBoolean("noiseSuppression", d.noiseSuppression),
+            echoCancellation = prefs.getBoolean("echoCancellation", d.echoCancellation),
+            audioSampleRate = prefs.getInt("audioSampleRate", d.audioSampleRate),
+            audioBitrate = prefs.getInt("audioBitrate", d.audioBitrate),
+            audioChannels = prefs.getInt("audioChannels", d.audioChannels),
+            stopAfterMin = prefs.getInt("stopAfterMin", d.stopAfterMin),
+            startDelaySec = prefs.getInt("startDelaySec", d.startDelaySec),
+            shakeToStop = prefs.getBoolean("shakeToStop", d.shakeToStop),
+            autoDeleteDays = prefs.getInt("autoDeleteDays", d.autoDeleteDays),
+            keepLastN = prefs.getInt("keepLastN", d.keepLastN),
+            freeWarnMb = prefs.getInt("freeWarnMb", d.freeWarnMb),
         )
     }
 
@@ -152,6 +201,23 @@ class SettingsStore(context: Context) {
             .putBoolean("facecam", s.facecamEnabled)
             .putFloat("micGain", s.micGain)
             .putFloat("internalGain", s.internalGain)
+            .putBoolean("touchIndicator", s.touchIndicatorEnabled)
+            .putBoolean("watermark", s.watermarkEnabled)
+            .putString("watermarkText", s.watermarkText)
+            .putString("watermarkPos", s.watermarkPosition.name)
+            .putFloat("watermarkSize", s.watermarkSizeSp)
+            .putFloat("watermarkOpacity", s.watermarkOpacity)
+            .putBoolean("noiseSuppression", s.noiseSuppression)
+            .putBoolean("echoCancellation", s.echoCancellation)
+            .putInt("audioSampleRate", s.audioSampleRate)
+            .putInt("audioBitrate", s.audioBitrate)
+            .putInt("audioChannels", s.audioChannels)
+            .putInt("stopAfterMin", s.stopAfterMin)
+            .putInt("startDelaySec", s.startDelaySec)
+            .putBoolean("shakeToStop", s.shakeToStop)
+            .putInt("autoDeleteDays", s.autoDeleteDays)
+            .putInt("keepLastN", s.keepLastN)
+            .putInt("freeWarnMb", s.freeWarnMb)
             .apply()
     }
 }

@@ -39,6 +39,7 @@ import com.bisto.screenrecorder.core.RecorderPhase
 import com.bisto.screenrecorder.core.RecorderState
 import com.bisto.screenrecorder.core.RecordingSettings
 import com.bisto.screenrecorder.core.SettingsStore
+import com.bisto.screenrecorder.core.AppLockStore
 import com.bisto.screenrecorder.overlay.OverlayController
 import com.bisto.screenrecorder.service.RecorderService
 import com.bisto.screenrecorder.ui.LeklaroColors
@@ -46,6 +47,7 @@ import com.bisto.screenrecorder.ui.LeklaroTheme
 import com.bisto.screenrecorder.library.RecordingItem
 import com.bisto.screenrecorder.ui.EditorTab
 import com.bisto.screenrecorder.ui.LibraryTab
+import com.bisto.screenrecorder.ui.LockScreen
 import com.bisto.screenrecorder.ui.RecordTab
 import com.bisto.screenrecorder.ui.SettingsTab
 
@@ -66,6 +68,10 @@ class MainActivity : ComponentActivity() {
     private var pendingRecordAfterNotification = false
     private var pendingRecordAfterCamera = false
     private var editingItem = mutableStateOf<RecordingItem?>(null)
+    private var unlockedAtMs = mutableStateOf(0L)
+    private var delayLeftSec = mutableStateOf(0)
+    private var delayThread: Thread? = null
+    @Volatile private var delayCancelled = false
 
     private val cameraPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -176,7 +182,25 @@ class MainActivity : ComponentActivity() {
                 ) { padding ->
                     Column(Modifier.padding(padding)) {
                         val editing = editingItem.value
-                        if (editing != null) {
+                        val lockStore = remember { AppLockStore(this@MainActivity) }
+                        val lockNeeded = tab != 0 && lockStore.isPinSet() &&
+                            (lockStore.lockTimeoutMin == 0 ||
+                                System.currentTimeMillis() - unlockedAtMs.value >
+                                lockStore.lockTimeoutMin * 60_000L)
+                        if (lockNeeded) {
+                            LockScreen(
+                                biometricEnabled = lockStore.biometricEnabled,
+                                onUnlockPin = { pin ->
+                                    if (lockStore.verifyPin(pin)) {
+                                        unlockedAtMs.value = System.currentTimeMillis()
+                                        true
+                                    } else false
+                                },
+                                onBiometric = { showBiometricPrompt {
+                                    unlockedAtMs.value = System.currentTimeMillis()
+                                } },
+                            )
+                        } else if (editing != null) {
                             EditorTab(item = editing, onBack = { editingItem.value = null })
                         } else when (tab) {
                             0 -> RecordTab(
@@ -251,6 +275,35 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun beginRecordFlow() {
+        val delay = settingsState.value.startDelaySec
+        if (delay > 0 && delayLeftSec.value == 0) {
+            delayCancelled = false
+            delayLeftSec.value = delay
+            toast("Recording consent in ${delay}s — tap Record again to cancel")
+            delayThread = kotlin.concurrent.thread(name = "leklaro-start-delay") {
+                var left = delay
+                while (left > 0 && !delayCancelled) {
+                    runOnUiThread { delayLeftSec.value = left }
+                    try { Thread.sleep(1000) } catch (_: InterruptedException) { break }
+                    left--
+                }
+                runOnUiThread {
+                    delayLeftSec.value = 0
+                    if (!delayCancelled) beginRecordFlowNow()
+                }
+            }
+            return
+        }
+        if (delayLeftSec.value > 0) {
+            delayCancelled = true
+            delayLeftSec.value = 0
+            toast("Delayed start cancelled")
+            return
+        }
+        beginRecordFlowNow()
+    }
+
+    private fun beginRecordFlowNow() {
         // Notifications first, alone: launching this prompt at the same time
         // as the mic prompt or the consent dialog makes them race on first
         // run. Recording still works if denied; the flow continues either way.
@@ -306,6 +359,28 @@ class MainActivity : ComponentActivity() {
         } catch (t: Throwable) {
             CrashLog.logError("launchConsent", t, null)
             toast("Could not open screen-capture consent: ${t.message}")
+        }
+    }
+
+    /** Framework BiometricPrompt (no extra dependency); PIN stays fallback. */
+    private fun showBiometricPrompt(onSuccess: () -> Unit) {
+        try {
+            val prompt = android.hardware.biometrics.BiometricPrompt.Builder(this)
+                .setTitle("Unlock Leklaro Recorder")
+                .setSubtitle("Library & Settings")
+                .setNegativeButton("Use PIN", mainExecutor) { _, _ -> }
+                .build()
+            prompt.authenticate(
+                android.os.CancellationSignal(), mainExecutor,
+                object : android.hardware.biometrics.BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(
+                        result: android.hardware.biometrics.BiometricPrompt.AuthenticationResult?
+                    ) { onSuccess() }
+                },
+            )
+        } catch (t: Throwable) {
+            CrashLog.logError("BiometricPrompt", t, null)
+            toast("Biometric unavailable — use your PIN")
         }
     }
 

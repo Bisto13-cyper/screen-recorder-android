@@ -45,6 +45,8 @@ import com.bisto.screenrecorder.core.Bookmark
 import com.bisto.screenrecorder.core.BookmarkStore
 import com.bisto.screenrecorder.core.Format
 import com.bisto.screenrecorder.editor.VideoEditor
+import com.bisto.screenrecorder.editor.VideoEditorPro
+import com.bisto.screenrecorder.library.RecordingsRepository
 import com.bisto.screenrecorder.library.RecordingItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -86,6 +88,8 @@ fun EditorTab(
     var statusIsError by remember { mutableStateOf(false) }
 
     var bookmarks by remember(item.uri) { mutableStateOf<List<Bookmark>>(emptyList()) }
+    var mergeCandidates by remember(item.uri) { mutableStateOf<List<RecordingItem>>(emptyList()) }
+    var mergeWith by remember(item.uri) { mutableStateOf<RecordingItem?>(null) }
 
     // Probe duration if MediaStore did not provide one, and load bookmarks.
     LaunchedEffect(item.uri) {
@@ -94,6 +98,12 @@ fun EditorTab(
         positionMs = 0
         bookmarks = withContext(Dispatchers.IO) {
             BookmarkStore.list(context, item.name)
+        }
+        mergeCandidates = withContext(Dispatchers.IO) {
+            try {
+                RecordingsRepository(context).listRecordings()
+                    .filter { it.uri != item.uri }
+            } catch (_: Throwable) { emptyList() }
         }
         if (durationMs <= 0) {
             val probed = withContext(Dispatchers.IO) { probeDurationMs(context, item) }
@@ -383,6 +393,100 @@ fun EditorTab(
                                 else LeklaroColors.Success,
                         fontSize = 13.sp,
                     )
+                }
+            }
+        }
+
+
+        // ---- V3 editor pro: split / speed / GIF / merge ----
+        Card(
+            colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Editor pro", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                OutlinedButton(
+                    enabled = !busy && durationMs > 0,
+                    onClick = {
+                        val atMs = positionMs
+                        runExport(
+                            workingMessage = "Splitting at ${Format.duration(atMs)}…",
+                            successMessage = "Saved both parts to Movies/ScreenRecorder.",
+                        ) { onProgress ->
+                            VideoEditorPro.splitCopy(context, item.uri, atMs, onProgress)
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("✂ Split into two at ${Format.duration(positionMs)}") }
+                Text("Speed copy (lossless timestamp scaling; audio pitch shifts):",
+                    color = LeklaroColors.Muted, fontSize = 13.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for (speed in listOf(0.5f, 1.5f, 2.0f)) {
+                        OutlinedButton(
+                            enabled = !busy,
+                            onClick = {
+                                runExport(
+                                    workingMessage = "Exporting ${speed}× copy…",
+                                    successMessage = "Saved ${speed}× copy to Movies/ScreenRecorder.",
+                                ) { onProgress ->
+                                    VideoEditorPro.speedCopy(context, item.uri, speed, onProgress)
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) { Text("${speed}×") }
+                    }
+                }
+                OutlinedButton(
+                    enabled = !busy && durationMs > 0,
+                    onClick = {
+                        val startMs = (trimRange.start * 1000).toLong()
+                        val lenMs = ((trimRange.endInclusive - trimRange.start) * 1000)
+                            .toLong().coerceIn(1_000, 30_000)
+                        runExport(
+                            workingMessage = "Exporting GIF (480p, 10 fps)…",
+                            successMessage = "Saved GIF to Pictures/ScreenRecorder.",
+                        ) { onProgress ->
+                            VideoEditorPro.exportGif(context, item.uri, startMs, lenMs, onProgress)
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("🎞 Export GIF of trim range (max 30s)") }
+                Text("Merge with another recording (same resolution/audio settings):",
+                    color = LeklaroColors.Muted, fontSize = 13.sp)
+                if (mergeCandidates.isEmpty()) {
+                    Text("No other recordings to merge with.",
+                        color = LeklaroColors.Muted, fontSize = 13.sp)
+                } else {
+                    for (candidate in mergeCandidates.take(6)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            TextButton(
+                                onClick = { mergeWith = candidate },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(
+                                    (if (mergeWith?.uri == candidate.uri) "● " else "○ ") +
+                                        candidate.name,
+                                    color = if (mergeWith?.uri == candidate.uri)
+                                        LeklaroColors.Cyan else LeklaroColors.Muted,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                    Button(
+                        enabled = !busy && mergeWith != null,
+                        onClick = {
+                            val other = mergeWith ?: return@Button
+                            runExport(
+                                workingMessage = "Merging…",
+                                successMessage = "Saved merged copy to Movies/ScreenRecorder.",
+                            ) { onProgress ->
+                                VideoEditorPro.mergeCopy(context, item.uri, other.uri, onProgress)
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Merge selected after this one") }
                 }
             }
         }

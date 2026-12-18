@@ -43,6 +43,9 @@ import com.bisto.screenrecorder.core.BookmarkStore
 import com.bisto.screenrecorder.overlay.DrawingOverlay
 import com.bisto.screenrecorder.overlay.FacecamOverlay
 import com.bisto.screenrecorder.overlay.OverlayController
+import com.bisto.screenrecorder.overlay.WatermarkOverlay
+import com.bisto.screenrecorder.core.ShakeWatcher
+import com.bisto.screenrecorder.core.WatermarkPosition
 import com.bisto.screenrecorder.video.FrameTee
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -89,6 +92,19 @@ class RecorderService : Service() {
         const val EXTRA_FACECAM = "facecam"
         const val EXTRA_MIC_GAIN = "micGain"
         const val EXTRA_INTERNAL_GAIN = "internalGain"
+        const val EXTRA_TOUCH = "touch"
+        const val EXTRA_WATERMARK = "watermark"
+        const val EXTRA_WATERMARK_TEXT = "watermarkText"
+        const val EXTRA_WATERMARK_POS = "watermarkPos"
+        const val EXTRA_WATERMARK_SIZE = "watermarkSize"
+        const val EXTRA_WATERMARK_OPACITY = "watermarkOpacity"
+        const val EXTRA_NS = "noiseSuppression"
+        const val EXTRA_AEC = "echoCancellation"
+        const val EXTRA_SAMPLE_RATE = "sampleRate"
+        const val EXTRA_AUDIO_BITRATE = "audioBitrate"
+        const val EXTRA_AUDIO_CHANNELS = "audioChannels"
+        const val EXTRA_STOP_AFTER = "stopAfterMin"
+        const val EXTRA_SHAKE = "shakeToStop"
 
         fun startIntent(
             context: Context,
@@ -108,6 +124,19 @@ class RecorderService : Service() {
             putExtra(EXTRA_FACECAM, settings.facecamEnabled)
             putExtra(EXTRA_MIC_GAIN, settings.micGain)
             putExtra(EXTRA_INTERNAL_GAIN, settings.internalGain)
+            putExtra(EXTRA_TOUCH, settings.touchIndicatorEnabled)
+            putExtra(EXTRA_WATERMARK, settings.watermarkEnabled)
+            putExtra(EXTRA_WATERMARK_TEXT, settings.watermarkText)
+            putExtra(EXTRA_WATERMARK_POS, settings.watermarkPosition.name)
+            putExtra(EXTRA_WATERMARK_SIZE, settings.watermarkSizeSp)
+            putExtra(EXTRA_WATERMARK_OPACITY, settings.watermarkOpacity)
+            putExtra(EXTRA_NS, settings.noiseSuppression)
+            putExtra(EXTRA_AEC, settings.echoCancellation)
+            putExtra(EXTRA_SAMPLE_RATE, settings.audioSampleRate)
+            putExtra(EXTRA_AUDIO_BITRATE, settings.audioBitrate)
+            putExtra(EXTRA_AUDIO_CHANNELS, settings.audioChannels)
+            putExtra(EXTRA_STOP_AFTER, settings.stopAfterMin)
+            putExtra(EXTRA_SHAKE, settings.shakeToStop)
         }
 
         fun actionIntent(context: Context, action: String): Intent =
@@ -123,6 +152,8 @@ class RecorderService : Service() {
     private var drawing: DrawingOverlay? = null
     private var facecam: FacecamOverlay? = null
     private var frameTee: FrameTee? = null
+    private var watermark: WatermarkOverlay? = null
+    private var shakeWatcher: ShakeWatcher? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
     private var outputUri: Uri? = null
@@ -204,6 +235,8 @@ class RecorderService : Service() {
         overlay?.hide()
         try { drawing?.hide() } catch (_: Throwable) {}
         try { facecam?.hide() } catch (_: Throwable) {}
+        try { watermark?.hide() } catch (_: Throwable) {}
+        try { shakeWatcher?.stop() } catch (_: Throwable) {}
         releaseWakeLock()
         super.onDestroy()
     }
@@ -221,6 +254,19 @@ class RecorderService : Service() {
             facecamEnabled = intent.getBooleanExtra(EXTRA_FACECAM, false),
             micGain = intent.getFloatExtra(EXTRA_MIC_GAIN, 1f),
             internalGain = intent.getFloatExtra(EXTRA_INTERNAL_GAIN, 1f),
+            touchIndicatorEnabled = intent.getBooleanExtra(EXTRA_TOUCH, false),
+            watermarkEnabled = intent.getBooleanExtra(EXTRA_WATERMARK, false),
+            watermarkText = intent.getStringExtra(EXTRA_WATERMARK_TEXT) ?: "Leklaro",
+            watermarkPosition = enumOr(EXTRA_WATERMARK_POS, intent, WatermarkPosition.BOTTOM_RIGHT),
+            watermarkSizeSp = intent.getFloatExtra(EXTRA_WATERMARK_SIZE, 16f),
+            watermarkOpacity = intent.getFloatExtra(EXTRA_WATERMARK_OPACITY, 0.85f),
+            noiseSuppression = intent.getBooleanExtra(EXTRA_NS, false),
+            echoCancellation = intent.getBooleanExtra(EXTRA_AEC, false),
+            audioSampleRate = intent.getIntExtra(EXTRA_SAMPLE_RATE, 44_100),
+            audioBitrate = intent.getIntExtra(EXTRA_AUDIO_BITRATE, 128_000),
+            audioChannels = intent.getIntExtra(EXTRA_AUDIO_CHANNELS, 2),
+            stopAfterMin = intent.getIntExtra(EXTRA_STOP_AFTER, 0),
+            shakeToStop = intent.getBooleanExtra(EXTRA_SHAKE, false),
         )
         val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
         val resultData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -245,6 +291,7 @@ class RecorderService : Service() {
                 elapsedMs = 0,
                 countdownLeftSec = settings.countdownSec,
                 audioSource = settings.audioSource,
+                touchIndicatorEnabled = settings.touchIndicatorEnabled,
                 errorMessage = null,
             )
         }
@@ -314,6 +361,30 @@ class RecorderService : Service() {
                 } catch (t: Throwable) {
                     CrashLog.logError("FacecamOverlay show", t, settingsSummary())
                 }
+            }
+        }
+        if (settings.watermarkEnabled && settings.watermarkText.isNotBlank()) {
+            try {
+                watermark = WatermarkOverlay(this).also {
+                    it.show(
+                        settings.watermarkText,
+                        WatermarkOverlay.Position.valueOf(settings.watermarkPosition.name),
+                        settings.watermarkSizeSp,
+                        settings.watermarkOpacity,
+                    )
+                }
+            } catch (t: Throwable) {
+                CrashLog.logError("WatermarkOverlay show", t, settingsSummary())
+            }
+        }
+        if (settings.shakeToStop) {
+            try {
+                shakeWatcher = ShakeWatcher(this) {
+                    toast("Shake detected — stopping recording")
+                    thread(name = "leklaro-shake-stop") { stopRecording() }
+                }.also { it.start() }
+            } catch (t: Throwable) {
+                CrashLog.logError("ShakeWatcher start", t, settingsSummary())
             }
         }
         try { acquireWakeLock() } catch (t: Throwable) {
@@ -459,7 +530,12 @@ class RecorderService : Service() {
         }
         recorder.apply {
             if (settings.audioSource == AudioSource.MICROPHONE) {
-                setAudioSource(MediaRecorder.AudioSource.MIC)
+                // VOICE_COMMUNICATION enables platform noise suppression /
+                // echo cancellation on most devices (V3 advanced audio).
+                setAudioSource(
+                    if (settings.noiseSuppression || settings.echoCancellation)
+                        MediaRecorder.AudioSource.VOICE_COMMUNICATION
+                    else MediaRecorder.AudioSource.MIC)
             }
             setVideoSource(MediaRecorder.VideoSource.SURFACE)
             setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
@@ -470,9 +546,9 @@ class RecorderService : Service() {
             setVideoFrameRate(settings.fps)
             if (settings.audioSource == AudioSource.MICROPHONE) {
                 setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-                setAudioEncodingBitRate(RecordingSettings.AUDIO_BITRATE)
-                setAudioSamplingRate(RecordingSettings.AUDIO_SAMPLE_RATE)
-                setAudioChannels(1)
+                setAudioEncodingBitRate(settings.audioBitrate)
+                setAudioSamplingRate(settings.audioSampleRate)
+                setAudioChannels(settings.audioChannels.coerceIn(1, 2))
             }
             setOrientationHint(currentOrientationHint())
             prepare()
@@ -709,6 +785,10 @@ class RecorderService : Service() {
         drawing = null
         try { facecam?.hide() } catch (_: Throwable) {}
         facecam = null
+        try { watermark?.hide() } catch (_: Throwable) {}
+        watermark = null
+        try { shakeWatcher?.stop() } catch (_: Throwable) {}
+        shakeWatcher = null
         try { frameTee?.stop() } catch (_: Throwable) {}
         frameTee = null
         // Encoders may exist if beginEncoding failed part-way (fail() path).
@@ -752,6 +832,12 @@ class RecorderService : Service() {
                 val elapsed = elapsedMs()
                 RecorderState.update { it.copy(elapsedMs = elapsed) }
                 overlay?.update(elapsed, paused)
+                if (settings.stopAfterMin > 0 &&
+                    elapsed >= settings.stopAfterMin * 60_000L && !paused) {
+                    toast("Auto-stop after ${settings.stopAfterMin} min reached")
+                    thread(name = "leklaro-auto-stop") { stopRecording() }
+                    break
+                }
                 val sec = elapsed / 1000
                 if (sec != lastNotificationSec) {
                     lastNotificationSec = sec

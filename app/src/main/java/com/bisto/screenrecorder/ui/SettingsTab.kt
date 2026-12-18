@@ -178,6 +178,11 @@ fun SettingsTab(
             }
         }
 
+        AdvancedAudioSection(settings, onSettingsChange)
+        OverlayProSection(settings, onSettingsChange)
+        StorageSection(settings, onSettingsChange)
+        AppLockSection()
+
         SectionTitle("Permissions")
         Card(colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
             modifier = Modifier.fillMaxWidth()) {
@@ -222,6 +227,7 @@ fun SettingsTab(
                 Text("• Recordings save to Movies/ScreenRecorder; delete them any time from Library or your gallery.")
                 Text("• Recording is always visible: system consent dialog, persistent notification, optional overlay bubble.")
                 Text("• Internal audio follows Android's playback-capture rules; apps that opt out stay silent.")
+                Text("• Touch indicator (optional, off by default): an accessibility service that only draws tap ripples while recording; it uses only the tapped element's position (Android requires window-content access for that) and never reads text or typed input.")
             }
         }
 
@@ -232,7 +238,7 @@ fun SettingsTab(
         Card(colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
             modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("Leklaro Recorder 1.1.0", fontWeight = FontWeight.SemiBold)
+                Text("Leklaro Recorder 1.2.0", fontWeight = FontWeight.SemiBold)
                 Text(
                     if (NativeCore.isNativeLoaded)
                         "Rust recorder-core: loaded (native audio mixing)"

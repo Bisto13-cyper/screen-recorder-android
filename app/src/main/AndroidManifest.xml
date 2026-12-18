@@ -31,6 +31,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
     <!-- Keep CPU awake while encoding. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Optional app-lock biometric unlock (framework BiometricPrompt). -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
 
     <!-- Deliberately NO android.permission.INTERNET: local-only app. -->
 
@@ -93,6 +95,23 @@
             <meta-data
                 android:name="android.service.quicksettings.ACTIVE_TILE"
                 android:value="true" />
+        </service>
+        <!-- Optional touch indicator (V3): off by default, user enables in
+             system Accessibility settings. Draws tap ripples only while
+             recording. Android requires canRetrieveWindowContent=true to
+             report tap bounds; code reads only the bounds rect, never
+             text/content, stores nothing. Disclosed in-app. -->
+        <service
+            android:name=".service.TouchIndicatorService"
+            android:exported="true"
+            android:label="@string/touch_indicator_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/touch_indicator_accessibility" />
         </service>
     </application>
 </manifest>

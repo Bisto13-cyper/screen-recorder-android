@@ -13,7 +13,7 @@ Record gaming, tutorials, presentations — with microphone, internal
 > and no uploading: the app has **no INTERNET permission** and recordings
 > stay on the device in `Movies/ScreenRecorder`.
 
-## Features (V1 + V2 Creator Tools, 1.1.0)
+## Features (V1 + V2 Creator Tools + V3 Pro Workflow, 1.2.0)
 
 - **Modes:** Gaming (60 fps, internal audio, high quality), Tutorial
   (internal + mic, crisp), Presentation (mic, balanced), Silent.
@@ -53,6 +53,39 @@ Record gaming, tutorials, presentations — with microphone, internal
   always preserved.
 - **Library (V2):** favourites (★ filter), rename, multi-select
   share/delete.
+- **🎛 Custom modes (V3):** save the current setup (audio, resolution,
+  fps, quality, countdown, overlay, facecam, touch indicator, watermark)
+  as a named mode on the Record tab; apply/delete in one tap. Built-in
+  modes remain.
+- **👆 Touch indicator (V3, optional, off by default):** ripple where you
+  tap, only while recording, via an accessibility service you enable
+  yourself in system settings. Android requires window-content access to
+  report tap position; the service uses only the tapped element's bounds,
+  never reads text or typed input, stores nothing, and ignores events
+  unless recording with the toggle on. Rings land at the tapped element's
+  centre (accessibility events carry no raw touch coordinates); taps on
+  non-clickable surfaces and swipes are not shown.
+- **💧 Text watermark (V3):** custom text, corner, size, opacity; burned
+  into the recording.
+- **✂ Editor pro (V3):** split into two at the playhead, merge two
+  matching recordings (same codec/geometry/audio — mismatches are
+  rejected with a clear message), speed copies 0.5×/1.5×/2× (lossless
+  timestamp scaling; audio pitch shifts), GIF export of the trim range
+  (480p, 10 fps, max 30 s, pure-Kotlin GIF encoder). Originals preserved.
+- **🎚 Advanced audio (V3):** noise suppression + echo cancellation
+  toggles (hardware effects / voice-communication source,
+  device-dependent), sample rate 44.1/48 kHz, bitrate 64/128/192 kbps,
+  mono/stereo.
+- **🔒 App lock (V3):** PIN (salted, iterated SHA-256) gates Library &
+  Settings; Record stays open. Framework BiometricPrompt unlock with PIN
+  fallback; re-lock timeout options. UI lock only — recordings in
+  MediaStore are not encrypted.
+- **🗄 Storage manager (V3):** total used, largest recordings, opt-in
+  auto-delete older-than / keep-last-N (★ favorites always kept, runs
+  only on confirmed Clean up), free-space warning threshold.
+- **⏰ Delayed start / auto-stop / shake-to-stop (V3):** delay before the
+  consent dialog (tap Record again to cancel), auto-stop after
+  5/15/30/60 min, optional firm-shake ×3 to stop.
 
 ## Build
 
@@ -155,9 +188,13 @@ Key files:
 | `SYSTEM_ALERT_WINDOW` | Floating controls bubble | Optional; recording works without it |
 | `FOREGROUND_SERVICE*` | Keep encoding while you use other apps | During recording |
 | `WAKE_LOCK` | Don't sleep mid-encode | During recording |
+| `CAMERA` + `FOREGROUND_SERVICE_CAMERA` | Facecam overlay | Only if enabled |
+| `USE_BIOMETRIC` | App-lock biometric unlock | Only if PIN lock set |
+| Accessibility service (optional) | Touch indicator ripples | Only if you enable it in system settings; recording-only |
 
 No `INTERNET`, no storage permission (MediaStore on API 29+), no
-accessibility service, no device-admin tricks.
+device-admin tricks. The optional accessibility service (touch
+indicator) is off by default and user-enabled; see Features.
 
 ## Limitations (honest list)
 
@@ -173,7 +210,12 @@ accessibility service, no device-admin tricks.
   annotations are burned in, not a separate editable layer.
 - Facecam preview orientation/aspect should be verified per device,
   especially landscape; circle clip can glitch on some OEM ROMs.
-- No GIF export, merge, captions, or touch indicator yet (roadmap).
+- Split/merge/speed are sample-copy (no re-encode): split parts may
+  overlap by up to one GOP; merge requires matching codec settings;
+  speed copies shift audio pitch. Crop and captions are not yet done.
+- Touch indicator rings at the tapped element's centre, not the
+  fingertip; non-clickable surfaces/swipes show nothing (Android
+  accessibility limit).
 - One recording at a time; max practical length bounded by storage
   (wake lock capped at 4 h).
 
@@ -184,9 +226,11 @@ accessibility service, no device-admin tricks.
 - **V2 (this, 1.1.0):** drawing annotation, screenshot during recording,
   facecam, bookmarks, basic editor (trim/frame/rotate), favourites,
   rename, multi-select.
-- **V3:** touch indicator, merge/split, crop, GIF export, captions,
-  per-app capture polish, storage management.
-- **V4:** scenes/layouts, scheduled recording, advanced audio.
+- **V3 (this, 1.2.0):** custom modes, touch indicator, watermark,
+  split/merge/speed/GIF editor, advanced audio, app lock, storage
+  manager, delayed start/auto-stop/shake-to-stop. Crop + captions moved
+  to V4.
+- **V4:** crop (transcode), captions, scenes/layouts, per-app profiles.
 - **V5:** cloud sync/sharing links, AI highlights/transcription
   (would need an explicit privacy re-design + INTERNET permission).
 
@@ -244,3 +288,15 @@ Common cases:
 14. V2 bookmarks: 🔖 Mark twice; stop; Library → Edit → bookmarks listed,
     tap seeks. Trim export + extract frame + rotate copy; original intact.
 15. V2 library: ★ favourite + filter, rename, multi-select share/delete.
+16. V3 custom mode: save current setup, change settings, Apply → restored.
+17. V3 watermark on (each corner) + touch indicator: enable service in
+    system Accessibility settings, record tapping buttons → ripples at
+    element centres in video; disable toggle → no ripples.
+18. V3 editor pro: split at playhead (both parts play), merge the parts
+    back, 0.5×/2× copies, GIF of a short trim range opens in gallery.
+19. V3 advanced audio: NS/AEC on, 48 kHz/192 kbps/stereo, then mono —
+    files play with sane audio in both paths (mic-only and both).
+20. V3 app lock: set PIN → Library/Settings locked, Record open;
+    biometric unlock; wrong PIN rejected; remove PIN.
+21. V3 storage: totals/largest sane; auto-delete policy preview keeps
+    favorites; delayed start + cancel; auto-stop 5 min (or shake ×3).

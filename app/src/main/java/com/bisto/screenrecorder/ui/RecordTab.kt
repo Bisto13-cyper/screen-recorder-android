@@ -174,6 +174,8 @@ fun RecordTab(
             }
         }
 
+        CustomModesSection(settings, onSettingsChange)
+
         // ---- audio source ----
         SectionTitle("Audio")
         Card(colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
@@ -239,6 +241,31 @@ fun RecordTab(
                 countdownSec = RecordingSettings.COUNTDOWN_OPTIONS[it]))
         }
 
+        ChipRow(
+            label = "Delayed start (consent dialog appears after the delay)",
+            options = RecordingSettings.START_DELAY_OPTIONS.map {
+                if (it == 0) "Off" else "${it}s"
+            },
+            selectedIndex = RecordingSettings.START_DELAY_OPTIONS
+                .indexOf(settings.startDelaySec).coerceAtLeast(0),
+            enabled = !active,
+        ) {
+            onSettingsChange(settings.copy(
+                startDelaySec = RecordingSettings.START_DELAY_OPTIONS[it]))
+        }
+        ChipRow(
+            label = "Auto-stop after",
+            options = RecordingSettings.STOP_AFTER_OPTIONS.map {
+                if (it == 0) "Off" else "$it min"
+            },
+            selectedIndex = RecordingSettings.STOP_AFTER_OPTIONS
+                .indexOf(settings.stopAfterMin).coerceAtLeast(0),
+            enabled = !active,
+        ) {
+            onSettingsChange(settings.copy(
+                stopAfterMin = RecordingSettings.STOP_AFTER_OPTIONS[it]))
+        }
+
         // ---- storage / estimate ----
         val metrics = context.resources.displayMetrics
         val (encW, encH) = settings.encodeSize(metrics.widthPixels, metrics.heightPixels)
@@ -246,7 +273,7 @@ fun RecordTab(
         val perMinute = NativeCore.estimateBytesSafe(
             60.0, bitrate.toLong(),
             if (settings.audioSource == AudioSource.NONE) 0
-            else RecordingSettings.AUDIO_BITRATE.toLong(),
+            else settings.audioBitrate.toLong(),
         )
         val freeBytes = remember {
             try {
@@ -267,6 +294,13 @@ fun RecordTab(
                 Text("Free storage: ${Format.bytes(freeBytes)} • " +
                     "Saves to Movies/ScreenRecorder",
                     color = LeklaroColors.Muted, fontSize = 13.sp)
+                if (settings.freeWarnMb > 0 && freeBytes in 0 until
+                    settings.freeWarnMb.toLong() * 1024 * 1024) {
+                    Text("⚠ Free space is below your ${settings.freeWarnMb} MB " +
+                        "warning threshold — consider cleaning up in " +
+                        "Settings → Storage manager.",
+                        color = LeklaroColors.Warning, fontSize = 13.sp)
+                }
             }
         }
 
