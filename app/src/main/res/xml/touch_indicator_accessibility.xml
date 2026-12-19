@@ -7,8 +7,9 @@
     AccessibilityEvent.getSource(); without it no tap bounds are available
     and no ring can be drawn. The code reads ONLY the tapped element's
     bounds rectangle to position the ripple: it never reads text, content
-    descriptions, or view hierarchies, stores nothing, and ignores every
-    event unless recording. This tradeoff is disclosed in-app and in the
+    descriptions, or view hierarchies, and ignores every event unless
+    recording. While recording it saves tap time + normalized position
+    in app-private storage for editor auto-zoom (never uploaded). This tradeoff is disclosed in-app and in the
     service description shown by Android.
   - No touch exploration, no key-event filtering, no gesture requests:
     the service observes click / touch-interaction events only and never

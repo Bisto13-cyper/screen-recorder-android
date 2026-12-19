@@ -31,6 +31,8 @@ import com.bisto.screenrecorder.MainActivity
 import com.bisto.screenrecorder.R
 import com.bisto.screenrecorder.audio.PcmMuxerPipeline
 import com.bisto.screenrecorder.core.AudioSource
+import com.bisto.screenrecorder.core.CaptureScope
+import com.bisto.screenrecorder.core.EncoderCapabilityQuery
 import com.bisto.screenrecorder.core.CrashLog
 import com.bisto.screenrecorder.core.Format
 import com.bisto.screenrecorder.core.Quality
@@ -117,6 +119,7 @@ class RecorderService : Service() {
         const val EXTRA_CAPTION_OVERLAY = "captionOverlay"
         const val EXTRA_CAPTION_LANGUAGE = "captionLanguage"
         const val EXTRA_SMART = "smartAnalysis"
+        const val EXTRA_CAPTURE_SCOPE = "captureScope"
 
         fun startIntent(
             context: Context,
@@ -153,6 +156,7 @@ class RecorderService : Service() {
             putExtra(EXTRA_CAPTION_OVERLAY, settings.captionOverlay)
             putExtra(EXTRA_CAPTION_LANGUAGE, settings.captionLanguage)
             putExtra(EXTRA_SMART, settings.smartAnalysis)
+            putExtra(EXTRA_CAPTURE_SCOPE, settings.captureScope.name)
         }
 
         fun actionIntent(context: Context, action: String): Intent =
@@ -190,7 +194,56 @@ class RecorderService : Service() {
     @Volatile private var countdownCancelled = false
     private var timerThread: Thread? = null
 
+    // Single-app (partial screen sharing) state, API 34+ callbacks below.
+    @Volatile private var capturedContentVisible = true
+    @Volatile private var lastCapturedWidth = 0
+    @Volatile private var lastCapturedHeight = 0
+    @Volatile private var lastScopeToastAtMs = 0L
+
     private val projectionCallback = object : MediaProjection.Callback() {
+        /**
+         * The captured app window changed size (rotation, split-screen,
+         * fold). The encoder size is fixed for the session — resizing an
+         * H.264 encoder mid-stream would corrupt the MP4 — so we only note
+         * it: Android scales/letterboxes the new content into the existing
+         * virtual display. The next recording picks the new size up.
+         * (Method added in API 34; never invoked below that.)
+         */
+        override fun onCapturedContentResize(width: Int, height: Int) {
+            if (width == lastCapturedWidth && height == lastCapturedHeight) return
+            lastCapturedWidth = width
+            lastCapturedHeight = height
+            Log.i(TAG, "Captured content resized to ${width}x$height " +
+                "(encoder size unchanged for this session)")
+            CrashLog.logMessage("onCapturedContentResize",
+                "${width}x$height scope=${settings.captureScope}", settingsSummary())
+            if (sessionActive && settings.captureScope == CaptureScope.SINGLE_APP) {
+                scopeToast("Captured app resized — recording continues " +
+                    "at the original size")
+            }
+        }
+
+        /**
+         * The captured app went to background / came back (single-app
+         * capture). We deliberately do NOT auto-pause: the user may return
+         * in a second, and pausing would desync the audio timeline. Frames
+         * may freeze or go black while hidden; we log + hint instead.
+         * (Method added in API 34; never invoked below that.)
+         */
+        override fun onCapturedContentVisibilityChanged(isVisible: Boolean) {
+            capturedContentVisible = isVisible
+            Log.i(TAG, "Captured content visible=$isVisible " +
+                "scope=${settings.captureScope}")
+            CrashLog.logMessage("onCapturedContentVisibilityChanged",
+                "visible=$isVisible", settingsSummary())
+            if (sessionActive && settings.captureScope == CaptureScope.SINGLE_APP) {
+                scopeToast(
+                    if (isVisible) "Captured app is back — recording it again"
+                    else "Captured app hidden — recording continues; " +
+                        "bring it back or tap Stop")
+            }
+        }
+
         override fun onStop() {
             // System revoked the projection (user stopped it from system UI,
             // another capture started, etc.) — finalise what we have.
@@ -293,6 +346,7 @@ class RecorderService : Service() {
             captionOverlay = intent.getBooleanExtra(EXTRA_CAPTION_OVERLAY, true),
             captionLanguage = intent.getStringExtra(EXTRA_CAPTION_LANGUAGE) ?: "",
             smartAnalysis = intent.getBooleanExtra(EXTRA_SMART, true),
+            captureScope = enumOr(EXTRA_CAPTURE_SCOPE, intent, CaptureScope.ENTIRE_SCREEN),
         )
         val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
         val resultData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -457,26 +511,78 @@ class RecorderService : Service() {
     }
 
     /**
-     * Some devices reject the requested encoder size/fps outright
-     * (prepare()/configure() throws). Retry once at a safe 720p/30
-     * configuration with the same audio source before giving up.
+     * Encoder fallback ladder: requested -> same res @60 -> 1080p60 ->
+     * 1080p30 -> 720p30 -> 480p30 (see RecordingSettings.fallbackLadder),
+     * always preserving the audio source/settings.
+     *
+     * Two layers:
+     *  1. Pre-flight: rungs the AVC encoder declares unsupported (size /
+     *     frame-rate / performance points) are skipped before any virtual
+     *     display exists — important on Android 14+, where a projection
+     *     consent allows only one virtual display, so a retry after display
+     *     creation may be refused by the platform.
+     *  2. Retry: if prepare()/configure() still throws (declared support
+     *     is not a guarantee), step down and try again.
      */
     private fun beginEncodingWithFallback() {
-        try {
-            beginEncoding()
-        } catch (first: Throwable) {
-            CrashLog.logError("beginEncoding (requested settings)", first, settingsSummary())
-            releaseEncoders()
-            cleanupOutputOnly()
-            if (settings.resolution == Resolution.P720 && settings.fps <= 30) throw first
-            settings = settings.copy(
-                resolution = Resolution.P720,
-                fps = 30,
-                quality = Quality.BALANCED,
-            )
-            Log.w(TAG, "Retrying encoding at 720p/30 after: ${first.message}")
-            beginEncoding()
+        val requested = settings
+        val metrics = displayMetrics()
+        val capability = EncoderCapabilityQuery.queryAvc()
+        var rungs = RecordingSettings.fallbackLadder(
+            requested.resolution, requested.fps)
+        if (capability != null) {
+            val supported = rungs.filter { (res, fps) ->
+                val (w, h) = requested.copy(resolution = res)
+                    .encodeSize(metrics.widthPixels, metrics.heightPixels)
+                capability.supports(w, h, fps).supported
+            }
+            // Never filter to nothing: the smallest rung is the last resort
+            // even if the encoder claims not to support it.
+            if (supported.isNotEmpty()) rungs = supported
+            if (rungs.first() != (requested.resolution to requested.fps)) {
+                val (w, h) = requested.encodeSize(
+                    metrics.widthPixels, metrics.heightPixels)
+                val reason = capability.supports(w, h, requested.fps).reason
+                Log.w(TAG, "Requested ${requested.resolution}/${requested.fps}fps " +
+                    "unsupported ($reason); stepping down to ${rungs.first()}")
+                CrashLog.logMessage("Encoder capability step-down",
+                    "requested=${requested.resolution}/${requested.fps}fps " +
+                        "reason=$reason using=${rungs.first()}",
+                    settingsSummary())
+                toast("Encoder can't do ${requested.resolution.label} " +
+                    "${requested.fps} fps — recording at " +
+                    "${rungs.first().first.label} ${rungs.first().second} fps")
+            }
         }
+
+        var lastError: Throwable? = null
+        for ((index, rung) in rungs.withIndex()) {
+            settings = requested.copy(
+                resolution = rung.first,
+                fps = rung.second,
+                // Keep the user's quality on early rungs; the safe rungs
+                // also drop to BALANCED bitrate like the old 720p retry.
+                quality = if (index == 0 || rung.second > 30) requested.quality
+                else Quality.BALANCED,
+            )
+            try {
+                beginEncoding()
+                if (index > 0) {
+                    toast("Recording at ${rung.first.label} ${rung.second} fps " +
+                        "(encoder rejected the higher setting)")
+                }
+                return
+            } catch (t: Throwable) {
+                lastError = t
+                CrashLog.logError(
+                    "beginEncoding rung ${rung.first}/${rung.second}fps",
+                    t, settingsSummary())
+                releaseEncoders()
+                cleanupOutputOnly()
+                if (!sessionActive) throw t
+            }
+        }
+        throw lastError ?: IllegalStateException("No encoder configuration worked")
     }
 
     @Synchronized
@@ -553,7 +659,7 @@ class RecorderService : Service() {
         mediaRecorder?.start()
         pipeline?.start()
         Log.i(TAG, "Recording ${width}x$height @${settings.fps}fps " +
-            "${settings.audioSource} -> $outputName")
+            "${settings.audioSource} scope=${settings.captureScope} -> $outputName")
     }
 
     private fun buildMediaRecorder(width: Int, height: Int, bitrate: Int): MediaRecorder {
@@ -865,7 +971,9 @@ class RecorderService : Service() {
     private fun settingsSummary(): String =
         "audio=${settings.audioSource} res=${settings.resolution} fps=${settings.fps} " +
             "quality=${settings.quality} countdown=${settings.countdownSec} " +
-            "overlay=${settings.overlayEnabled}"
+            "overlay=${settings.overlayEnabled} scope=${settings.captureScope} " +
+            "capturedVisible=$capturedContentVisible " +
+            "capturedSize=${lastCapturedWidth}x$lastCapturedHeight"
 
     private fun fail(message: String, cause: Throwable? = null) {
         Log.e(TAG, message, cause)
@@ -1045,7 +1153,10 @@ class RecorderService : Service() {
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_tile_record)
             .setContentTitle(title)
-            .setContentText("Leklaro Recorder • ${settings.audioSource.label}")
+            .setContentText(
+                "Leklaro Recorder • ${settings.audioSource.label}" +
+                    if (settings.captureScope == CaptureScope.SINGLE_APP)
+                        " • Single app" else "")
             .setContentIntent(openApp)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -1138,6 +1249,14 @@ class RecorderService : Service() {
             if (wakeLock?.isHeld == true) wakeLock?.release()
         } catch (_: Throwable) {}
         wakeLock = null
+    }
+
+    /** Throttled toast for single-app resize/visibility hints. */
+    private fun scopeToast(message: String) {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastScopeToastAtMs < 10_000) return
+        lastScopeToastAtMs = now
+        toast(message)
     }
 
     private fun toast(message: String) {

@@ -13,7 +13,7 @@ Record gaming, tutorials, presentations — with microphone, internal
 > and no uploading: the app has **no INTERNET permission** and recordings
 > stay on the device in `Movies/ScreenRecorder`.
 
-## Features (V1 + V2 Creator Tools + V3 Pro Workflow + V4 Smart Features, 1.3.0)
+## Features (V1–V4 + Single-app / Auto-zoom / V5 Backup / 4K·120, 1.4.0)
 
 - **Modes:** Gaming (60 fps, internal audio, high quality), Tutorial
   (internal + mic, crisp), Presentation (mic, balanced), Silent.
@@ -21,9 +21,13 @@ Record gaming, tutorials, presentations — with microphone, internal
 - **Audio sources:** none / microphone / internal (playback capture,
   API 29+) / **both mixed** — PCM capture → Rust `mixPcm` (soft-clipped,
   per-source gains) → AAC. Kotlin fallback if the `.so` is missing.
-- **Capture:** native/1080p/720p/480p, 24/30/60 fps, Low/Balanced/High
-  quality (bitrate from the Rust core), 0/3/5/10 s countdown,
-  pause/resume, H.264 + AAC MP4.
+- **Capture:** native/4K/1080p/720p/480p (never upscaled past the
+  display), 24/30/60/90/120 fps where the encoder sustains it
+  (unsupported combos are disabled with the reason; a capability-aware
+  fallback ladder steps down instead of failing), Low/Balanced/High
+  quality (bitrate from the Rust core, cap 100 Mbit/s), 0/3/5/10 s
+  countdown, pause/resume, H.264 + AAC MP4. 4K/90–120 fps shows a
+  heat/battery/storage warning with the size-per-minute estimate.
 - **Controls:** big record button, persistent notification actions,
   draggable floating overlay bubble (timer, pause, stop, minimise),
   Quick Settings tile that opens the app.
@@ -61,8 +65,10 @@ Record gaming, tutorials, presentations — with microphone, internal
   tap, only while recording, via an accessibility service you enable
   yourself in system settings. Android requires window-content access to
   report tap position; the service uses only the tapped element's bounds,
-  never reads text or typed input, stores nothing, and ignores events
-  unless recording with the toggle on. Rings land at the tapped element's
+  never reads text or typed input, and ignores events unless recording
+  with the toggle on. While recording it saves each tap's time and
+  normalized position in app-private storage (for editor auto-zoom);
+  that data never leaves the device and is included in backups. Rings land at the tapped element's
   centre (accessibility events carry no raw touch coordinates); taps on
   non-clickable surfaces and swipes are not shown.
 - **💧 Text watermark (V3):** custom text, corner, size, opacity; burned
@@ -110,6 +116,33 @@ Record gaming, tutorials, presentations — with microphone, internal
 - **🔇 Silence trim (V4):** detect long silences (energy/transcript)
   and export a copy with them removed (sample-copy concat; joins are
   keyframe-bound).
+- **🪟 Single-app recording (1.4.0):** Record tab → Capture scope:
+  Entire screen or Single app (Android 14+ `MediaProjectionConfig`
+  user-choice; the system dialog still lets you pick entire screen).
+  Notifications and other apps stay out of the video. Honest limit:
+  the bubble/drawing/facecam/captions/watermark still work as controls
+  but may **not appear** in a single-app capture. Pre-Android-14 falls
+  back to entire screen with a message. Content resize/visibility
+  callbacks are logged; the encoder size stays fixed for the session.
+- **🔍 Auto-zoom on taps (1.4.0):** with the touch indicator on, tap
+  times/positions are saved app-privately during recording. Editor →
+  Auto-zoom exports a copy that smoothly zooms to each tap (1.5×/2×/
+  2.5×, adjustable hold, nearby taps pan instead of zooming out/in),
+  with tap markers (tap to seek) and manual keyframes (add at playhead,
+  3×3 grid or X/Y sliders) for recordings without tap data. Full
+  transcode with progress + cancel; original preserved. Tap position
+  is the tapped element's centre (accessibility limit), so taps on
+  empty surfaces produce no zoom point.
+- **💾 Encrypted backup / restore / migration (V5, 1.4.0):** Settings →
+  Backup. One password-encrypted `.leklaro-backup` file (AES-256-GCM,
+  PBKDF2-HMAC-SHA256 210k iterations) containing settings, custom modes,
+  favorites, app-lock hash, and bookmarks/transcripts/tags/chapters/
+  tap sidecars; crash log and the recordings themselves are optional
+  (recordings off by default, with a size warning). Saved via the system
+  file picker — no cloud, still no INTERNET permission. Restore first
+  authenticates and previews counts (wrong password changes nothing),
+  then Merge (favorites union, existing sidecars/recordings kept) or
+  Replace; sidecars relink to recordings by name on a new phone.
 
 ## Build
 
@@ -247,7 +280,18 @@ indicator) is off by default and user-enabled; see Features.
   audio around cuts.
 - Touch indicator rings at the tapped element's centre, not the
   fingertip; non-clickable surfaces/swipes show nothing (Android
-  accessibility limit).
+  accessibility limit) — auto-zoom inherits this.
+- Single-app capture: overlays may be invisible in the video; the app
+  cannot detect whether you chose single-app or entire screen in the
+  system dialog; resizing the captured app does not resize the encoder.
+- 4K needs a >1080p display to exceed native resolution; 90/120 fps
+  also needs a matching display refresh and sustained encoder/Media-
+  Projection delivery — capability checks + the fallback ladder handle
+  rejection, but the achieved frame rate is device-dependent.
+- Backups are only as safe as the password (no recovery); restoring
+  previews by decrypting the whole file first, so very large
+  recordings-included backups take two passes. Replace does not delete
+  recordings.
 - One recording at a time; max practical length bounded by storage
   (wake lock capped at 4 h).
 
@@ -265,8 +309,10 @@ indicator) is off by default and user-enabled; see Features.
 - **V4 (this, 1.3.0):** live captions/transcript + SRT, transcript
   search, smart naming/tags, auto chapters/highlights, crop/resize
   transcode, silence trim. All on-device; no INTERNET permission.
-- **V5:** cloud sync/sharing links, scenes/layouts, per-app profiles
-  (cloud would need an explicit privacy re-design + INTERNET).
+- **V5 (this, 1.4.0):** encrypted local backup/restore/migration
+  (no cloud — that would need an explicit privacy re-design +
+  INTERNET), plus single-app recording, editor auto-zoom on taps,
+  and 4K/90–120 fps capture with encoder-capability gating.
 
 
 ## Troubleshooting
@@ -343,3 +389,16 @@ Common cases:
     in sync, original intact; cancel mid-export leaves no partial file.
 25. V4 silence trim: record speech with 5 s gaps → export removes gaps,
     speech intact.
+26. 1.4.0 single-app: Capture scope → Single app, record one app while
+    a notification arrives → notification not in video; bubble controls
+    still work; check whether drawing/facecam appear (may not).
+27. 1.4.0 auto-zoom: touch indicator on, record tapping buttons in
+    different corners → Editor → Auto-zoom markers listed, export 2× →
+    smooth zoom to each tap, audio in sync, original intact. Add a
+    manual keyframe on an old recording and export again.
+28. 1.4.0 backup: Settings → Backup, export metadata-only with a
+    password; restore with wrong password (nothing changes), then Merge
+    preview counts sane; repeat including recordings if space allows.
+29. 1.4.0 4K/120: on a capable device pick 4K and 120 fps (or see the
+    disabled reason), record 30 s → plays smoothly, file size ≈ estimate;
+    device stays usable (heat warning was honest).

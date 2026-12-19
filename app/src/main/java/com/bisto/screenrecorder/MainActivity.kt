@@ -34,6 +34,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.bisto.screenrecorder.core.AudioSource
+import com.bisto.screenrecorder.core.CaptureScope
 import com.bisto.screenrecorder.core.CrashLog
 import com.bisto.screenrecorder.core.RecorderPhase
 import com.bisto.screenrecorder.core.RecorderState
@@ -355,11 +356,49 @@ class MainActivity : ComponentActivity() {
         if (RecorderState.state.value.isActive) return
         try {
             val manager = getSystemService(MediaProjectionManager::class.java)
-            consentLauncher.launch(manager.createScreenCaptureIntent())
+            consentLauncher.launch(screenCaptureIntent(manager))
         } catch (t: Throwable) {
             CrashLog.logError("launchConsent", t, null)
             toast("Could not open screen-capture consent: ${t.message}")
         }
+    }
+
+    /**
+     * Consent intent for the chosen capture scope. On Android 14+ (API 34)
+     * the config decides what the system dialog offers:
+     *  - ENTIRE_SCREEN -> createConfigForDefaultDisplay(): whole display only.
+     *  - SINGLE_APP    -> createConfigForUserChoice(): the user picks one
+     *    app (partial screen sharing) or can still choose the entire screen.
+     * Below API 34 there is no single-app capture, so SINGLE_APP falls back
+     * to the legacy entire-screen intent (the Record tab disables the option
+     * there; this also covers a setting persisted on a newer device).
+     * Any failure building the config intent falls back to the legacy intent
+     * rather than blocking recording.
+     */
+    private fun screenCaptureIntent(manager: MediaProjectionManager): Intent {
+        val scope = RecordingSettings.effectiveCaptureScope(
+            settingsState.value.captureScope, Build.VERSION.SDK_INT)
+        if (settingsState.value.captureScope == CaptureScope.SINGLE_APP &&
+            scope == CaptureScope.ENTIRE_SCREEN) {
+            toast("Single-app capture needs Android 14+ — recording the entire screen.")
+        }
+        if (Build.VERSION.SDK_INT >= RecordingSettings.SINGLE_APP_MIN_SDK) {
+            try {
+                val config = if (scope == CaptureScope.SINGLE_APP) {
+                    android.media.projection.MediaProjectionConfig
+                        .createConfigForUserChoice()
+                } else {
+                    android.media.projection.MediaProjectionConfig
+                        .createConfigForDefaultDisplay()
+                }
+                return manager.createScreenCaptureIntent(config)
+            } catch (t: Throwable) {
+                CrashLog.logError("createScreenCaptureIntent(config) fallback", t,
+                    "scope=$scope sdk=${Build.VERSION.SDK_INT}")
+            }
+        }
+        @Suppress("DEPRECATION")
+        return manager.createScreenCaptureIntent()
     }
 
     /** Framework BiometricPrompt (no extra dependency); PIN stays fallback. */

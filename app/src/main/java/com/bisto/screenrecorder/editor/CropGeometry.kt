@@ -104,6 +104,32 @@ object CropGeometry {
         return minOf(outW, cropW) to minOf(outH, cropH)
     }
 
+    /**
+     * Normalized viewport size (width fraction, height fraction of the
+     * source frame) for auto-zoom: the largest crop of the target aspect
+     * shrunk by [zoom] (1 = no zoom, 2 = half width/height, i.e. 2x
+     * magnification when stretched back to the output size).
+     *
+     * [aspectRatio] is *target aspect / source aspect* (1 = output keeps
+     * the source aspect, the auto-zoom export case). A wider target
+     * (ratio > 1) crops height first: fractions are (1, 1/ratio) before
+     * zoom; a taller target crops width: (ratio, 1). Invalid inputs are
+     * sanitized rather than throwing: a non-finite or non-positive
+     * [aspectRatio] means 1, and [zoom] is clamped to 1..4 (zooming out
+     * past the full frame is not possible).
+     */
+    fun zoomViewportSize(aspectRatio: Float, zoom: Float): Pair<Float, Float> {
+        val ratio = if (aspectRatio.isFinite() && aspectRatio > 0f) {
+            aspectRatio.coerceIn(0.1f, 10f)
+        } else {
+            1f
+        }
+        val safeZoom = if (zoom.isFinite()) zoom.coerceIn(1f, 4f) else 1f
+        val baseW = minOf(1f, ratio)
+        val baseH = minOf(1f, 1f / ratio)
+        return (baseW / safeZoom) to (baseH / safeZoom)
+    }
+
     /** Largest even number <= [value] (value is non-negative here). */
     private fun evenFloor(value: Int): Int = value - (value and 1)
 

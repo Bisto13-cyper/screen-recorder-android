@@ -17,7 +17,12 @@ object NativeCore {
         System.loadLibrary("recorder_core")
         true
     } catch (t: Throwable) {
-        Log.w(TAG, "librecorder_core.so not loaded, using Kotlin fallback", t)
+        // Logging must never break class init (e.g. plain-JVM unit tests
+        // where android.util.Log is a stub).
+        try {
+            Log.w(TAG, "librecorder_core.so not loaded, using Kotlin fallback", t)
+        } catch (_: Throwable) {
+        }
         false
     }
 
@@ -85,7 +90,11 @@ object NativeCore {
         return ((videoBps + audioBps) * durationSec / 8).toLong()
     }
 
-    /** Recommended video bitrate (bps); quality 0=low, 1=medium, 2=high. 0 if invalid. */
+    /**
+     * Recommended video bitrate (bps); quality 0=low, 1=medium, 2=high.
+     * 0 if invalid. Scales to 4K/120 fps (capped at 100 Mbit/s, fps
+     * discounted above 60); see RecordingSettings.fallbackBitrate.
+     */
     fun recommendedBitrateSafe(width: Int, height: Int, fps: Int, quality: Int): Int {
         if (isNativeLoaded) {
             try {

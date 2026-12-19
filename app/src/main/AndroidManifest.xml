@@ -109,7 +109,8 @@
              system Accessibility settings. Draws tap ripples only while
              recording. Android requires canRetrieveWindowContent=true to
              report tap bounds; code reads only the bounds rect, never
-             text/content, stores nothing. Disclosed in-app. -->
+             text/content. While recording it saves tap time + normalized
+             position app-privately for editor auto-zoom. Disclosed in-app. -->
         <service
             android:name=".service.TouchIndicatorService"
             android:exported="true"

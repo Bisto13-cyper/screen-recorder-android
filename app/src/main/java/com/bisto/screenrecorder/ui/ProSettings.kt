@@ -1,7 +1,11 @@
 package com.bisto.screenrecorder.ui
 
+import android.content.Intent
+import android.net.Uri
 import android.os.Environment
 import android.os.StatFs
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -12,6 +16,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
@@ -34,6 +39,12 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.bisto.screenrecorder.core.AppLockStore
+import com.bisto.screenrecorder.core.BackupException
+import com.bisto.screenrecorder.core.BackupManifest
+import com.bisto.screenrecorder.core.BackupStore
+import com.bisto.screenrecorder.core.RecordingsInfo
+import com.bisto.screenrecorder.core.RestoreMode
+import com.bisto.screenrecorder.core.RestoreSummary
 import com.bisto.screenrecorder.core.CustomMode
 import com.bisto.screenrecorder.core.CustomModeStore
 import com.bisto.screenrecorder.core.Format
@@ -48,6 +59,9 @@ import com.bisto.screenrecorder.service.TouchIndicatorService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 
 // ---------- custom modes ----------
@@ -537,5 +551,389 @@ fun CaptionsSection(
                 checked = settings.smartAnalysis,
             ) { onSettingsChange(settings.copy(smartAnalysis = it)) }
         }
+    }
+}
+
+// ---------- V5 backup / restore / migration ----------
+
+/**
+ * Encrypted backup & restore. Export writes one password-encrypted
+ * `.leklaro-backup` file to a user-chosen SAF destination; restore
+ * verifies + previews the manifest before applying anything, then
+ * merges or replaces. Everything runs on Dispatchers.IO; nothing is
+ * uploaded (no INTERNET permission, no cloud).
+ */
+@Composable
+fun BackupSection() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var exportPassword by remember { mutableStateOf("") }
+    var exportConfirm by remember { mutableStateOf("") }
+    var includeRecordings by remember { mutableStateOf(false) }
+    var includeCrashLog by remember { mutableStateOf(false) }
+    var recordingsInfo by remember { mutableStateOf<RecordingsInfo?>(null) }
+
+    var restorePassword by remember { mutableStateOf("") }
+    var pendingRestoreUri by remember { mutableStateOf<Uri?>(null) }
+    var preview by remember { mutableStateOf<BackupManifest?>(null) }
+    var restoreModeIndex by remember { mutableStateOf(0) } // 0 merge, 1 replace
+    var restoreSummary by remember { mutableStateOf<RestoreSummary?>(null) }
+
+    var busy by remember { mutableStateOf<String?>(null) }
+    var lastPercent by remember { mutableStateOf(-1) }
+    var status by remember { mutableStateOf<String?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(Unit) {
+        recordingsInfo = withContext(Dispatchers.IO) {
+            BackupStore.recordingsInfo(context)
+        }
+    }
+
+    fun progress(label: String): (Long, Long) -> Unit = { done, total ->
+        val percent = if (total > 0) ((done * 100) / total).toInt() else -1
+        if (percent != lastPercent) {
+            lastPercent = percent
+            busy = if (percent in 0..100) "$label $percent%" else label
+        }
+    }
+
+    val createBackup = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream"),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val password = exportPassword
+        busy = "Creating encrypted backup…"
+        lastPercent = -1
+        error = null
+        status = null
+        scope.launch {
+            try {
+                val manifest = withContext(Dispatchers.IO) {
+                    BackupStore.export(
+                        context, uri, password,
+                        includeRecordings = includeRecordings,
+                        includeCrashLog = includeCrashLog,
+                        onProgress = progress("Creating encrypted backup…"),
+                    )
+                }
+                status = "Backup saved: ${manifest.prefsCount} settings files, " +
+                    "${manifest.sidecarCount} bookmark/transcript files" +
+                    if (manifest.includesRecordings) {
+                        ", ${manifest.recordingsCount} recordings " +
+                            "(${Format.bytes(manifest.recordingsBytes)})."
+                    } else {
+                        " (recordings not included)."
+                    } + " Keep the password safe — it cannot be recovered."
+                exportPassword = ""
+                exportConfirm = ""
+            } catch (e: BackupException) {
+                error = e.message
+            } catch (t: Throwable) {
+                error = "Backup failed: ${t.message}"
+            } finally {
+                busy = null
+            }
+        }
+    }
+
+    fun verifyPendingRestore() {
+        val uri = pendingRestoreUri ?: return
+        val password = restorePassword
+        busy = "Verifying backup (decrypting + checking)…"
+        lastPercent = -1
+        error = null
+        status = null
+        scope.launch {
+            try {
+                preview = withContext(Dispatchers.IO) {
+                    BackupStore.preview(context, uri, password)
+                }
+            } catch (e: BackupException) {
+                error = e.message
+            } catch (t: Throwable) {
+                error = "Could not open the backup: ${t.message}"
+            } finally {
+                busy = null
+            }
+        }
+    }
+
+    val openBackup = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        pendingRestoreUri = uri
+        verifyPendingRestore()
+    }
+
+    SectionTitle("Backup & restore (V5)")
+    Card(colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+        modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(
+                "One password-encrypted .leklaro-backup file with your " +
+                    "settings, custom modes, ★ favorites, bookmarks, " +
+                    "transcripts and smart data — for moving to a new " +
+                    "phone or keeping a safe copy. It also contains the " +
+                    "app-lock PIN hash, so the password matters. Nothing " +
+                    "is uploaded anywhere; you choose where the file goes.",
+                color = LeklaroColors.Muted, fontSize = 13.sp,
+            )
+
+            // ---- export ----
+            Text("Create backup", fontWeight = FontWeight.SemiBold)
+            OutlinedTextField(
+                value = exportPassword,
+                onValueChange = { exportPassword = it },
+                label = { Text("Backup password (min 8 characters)") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Password),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = exportConfirm,
+                onValueChange = { exportConfirm = it },
+                label = { Text("Confirm password") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Password),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            if (exportPassword.isNotEmpty() && exportPassword.length < 8) {
+                Text("Password is too short (minimum 8 characters).",
+                    color = LeklaroColors.Warning, fontSize = 13.sp)
+            } else if (exportConfirm.isNotEmpty() &&
+                exportConfirm != exportPassword
+            ) {
+                Text("Passwords do not match.",
+                    color = LeklaroColors.Warning, fontSize = 13.sp)
+            }
+            ToggleRow(
+                title = "Include recordings",
+                desc = recordingsInfo?.let { info ->
+                    "${info.count} recordings, ${Format.bytes(info.totalBytes)} " +
+                        "in Movies/ScreenRecorder. The backup file will be " +
+                        "about that large and can take a while — make sure " +
+                        "the destination has room."
+                } ?: "Checking recordings size…",
+                checked = includeRecordings,
+            ) { includeRecordings = it }
+            ToggleRow(
+                title = "Include crash log",
+                desc = "Diagnostics log (filesDir/crash-log.txt). Off by " +
+                    "default; only useful for bug reports / migration.",
+                checked = includeCrashLog,
+            ) { includeCrashLog = it }
+            Button(
+                enabled = busy == null && exportPassword.length >= 8 &&
+                    exportPassword == exportConfirm,
+                onClick = {
+                    // SAF create: user picks Files / SD card / another
+                    // app. Share the saved file later from Files if needed.
+                    createBackup.launch(BackupStore.suggestedFileName())
+                },
+            ) { Text("Create encrypted backup…") }
+
+            // ---- restore ----
+            Text("Restore backup", fontWeight = FontWeight.SemiBold)
+            Text(
+                "Pick a .leklaro-backup file. It is verified and " +
+                    "previewed first — nothing changes until you confirm " +
+                    "merge or replace.",
+                color = LeklaroColors.Muted, fontSize = 13.sp,
+            )
+            OutlinedTextField(
+                value = restorePassword,
+                onValueChange = { restorePassword = it },
+                label = { Text("Backup password") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Password),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    enabled = busy == null && restorePassword.isNotEmpty(),
+                    onClick = { openBackup.launch(arrayOf("*/*")) },
+                ) { Text("Choose backup file…") }
+                if (pendingRestoreUri != null) {
+                    OutlinedButton(
+                        enabled = busy == null && restorePassword.isNotEmpty(),
+                        onClick = { verifyPendingRestore() },
+                    ) { Text("Verify again") }
+                }
+            }
+
+            busy?.let { label ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    CircularProgressIndicator()
+                    Text(label, color = LeklaroColors.Muted, fontSize = 13.sp)
+                }
+            }
+            status?.let { Text(it, color = LeklaroColors.Success, fontSize = 13.sp) }
+            error?.let { Text(it, color = LeklaroColors.RecordRed, fontSize = 13.sp) }
+        }
+    }
+
+    // ---- preview + merge/replace choice ----
+    preview?.let { manifest ->
+        val created = remember(manifest.createdEpochMs) {
+            SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
+                .format(Date(manifest.createdEpochMs))
+        }
+        AlertDialog(
+            onDismissRequest = { if (busy == null) preview = null },
+            title = { Text("Restore this backup?") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Created $created • app ${manifest.appVersion}\n" +
+                            "• ${manifest.prefsCount} settings files " +
+                            "(settings, modes, favorites, app lock)\n" +
+                            "• ${manifest.sidecarCount} bookmark / " +
+                            "transcript / smart files\n" +
+                            if (manifest.includesRecordings) {
+                                "• ${manifest.recordingsCount} recordings " +
+                                    "(${Format.bytes(manifest.recordingsBytes)})"
+                            } else {
+                                "• No recordings included"
+                            } +
+                            if (manifest.includesCrashLog) {
+                                "\n• Includes crash log"
+                            } else {
+                                ""
+                            },
+                        fontSize = 13.sp,
+                    )
+                    ChipRow(
+                        label = "Restore mode",
+                        options = listOf("Merge", "Replace"),
+                        selectedIndex = restoreModeIndex,
+                    ) { restoreModeIndex = it }
+                    Text(
+                        if (restoreModeIndex == 0) {
+                            "Merge: backup settings win on conflict, ★ " +
+                                "favorites from both sides are kept, " +
+                                "existing bookmark/transcript files and " +
+                                "recordings with the same name are kept."
+                        } else {
+                            "Replace: current settings, modes, favorites, " +
+                                "app-lock PIN, bookmarks, transcripts and " +
+                                "smart data are overwritten by the backup. " +
+                                "Recordings already here are not deleted; " +
+                                "exact duplicates are skipped."
+                        },
+                        color = LeklaroColors.Muted, fontSize = 13.sp,
+                    )
+                    Text(
+                        "Restart the app after restoring so every screen " +
+                            "reloads the restored data.",
+                        color = LeklaroColors.Warning, fontSize = 13.sp,
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = busy == null,
+                    onClick = {
+                        val uri = pendingRestoreUri ?: return@Button
+                        val password = restorePassword
+                        val mode = if (restoreModeIndex == 0) {
+                            RestoreMode.MERGE
+                        } else {
+                            RestoreMode.REPLACE
+                        }
+                        busy = "Restoring backup…"
+                        lastPercent = -1
+                        error = null
+                        status = null
+                        scope.launch {
+                            try {
+                                val summary = withContext(Dispatchers.IO) {
+                                    BackupStore.restore(
+                                        context, uri, password, mode,
+                                        onProgress = progress("Restoring backup…"),
+                                    )
+                                }
+                                preview = null
+                                restoreSummary = summary
+                                restorePassword = ""
+                                pendingRestoreUri = null
+                            } catch (e: BackupException) {
+                                error = e.message
+                                preview = null
+                            } catch (t: Throwable) {
+                                error = "Restore failed: ${t.message}"
+                                preview = null
+                            } finally {
+                                busy = null
+                            }
+                        }
+                    },
+                ) {
+                    Text(if (restoreModeIndex == 0) "Merge restore"
+                    else "Replace restore")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = busy == null,
+                    onClick = { preview = null },
+                ) { Text("Cancel") }
+            },
+        )
+    }
+
+    // ---- done: advise restart ----
+    restoreSummary?.let { summary ->
+        AlertDialog(
+            onDismissRequest = { restoreSummary = null },
+            title = { Text("Restore complete") },
+            text = {
+                Text(
+                    "${summary.prefsApplied} settings files applied, " +
+                        "${summary.sidecarsWritten} bookmark/transcript " +
+                        "files written (${summary.sidecarsSkipped} kept " +
+                        "existing), ${summary.recordingsRestored} " +
+                        "recordings restored (${summary.recordingsSkipped} " +
+                        "skipped as duplicates)" +
+                        if (summary.crashLogRestored) ", crash log restored." else "." +
+                        "\n\nPlease restart the app now so settings, modes " +
+                        "and favorites reload everywhere.",
+                    fontSize = 13.sp,
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    restoreSummary = null
+                    try {
+                        val launch = context.packageManager
+                            .getLaunchIntentForPackage(context.packageName)
+                        val component = launch?.component
+                        if (component != null) {
+                            context.startActivity(
+                                Intent.makeRestartActivityTask(component))
+                        }
+                    } catch (_: Throwable) {
+                        // Fall through to exit; user relaunches manually.
+                    }
+                    Runtime.getRuntime().exit(0)
+                }) { Text("Restart app now") }
+            },
+            dismissButton = {
+                TextButton(onClick = { restoreSummary = null }) {
+                    Text("Later")
+                }
+            },
+        )
     }
 }

@@ -31,6 +31,8 @@ data class CustomMode(
     val watermarkPosition: String,
     val micGain: Float,
     val internalGain: Float,
+    /** CaptureScope enum name; default keeps pre-1.4 modes valid. */
+    val captureScope: String = CaptureScope.ENTIRE_SCREEN.name,
 )
 
 /**
@@ -66,7 +68,8 @@ object CustomModes {
                 append("\"watermarkText\":\"").append(escapeJson(m.watermarkText)).append("\",")
                 append("\"watermarkPosition\":\"").append(escapeJson(m.watermarkPosition)).append("\",")
                 append("\"micGain\":").append(jsonFloat(m.micGain)).append(',')
-                append("\"internalGain\":").append(jsonFloat(m.internalGain))
+                append("\"internalGain\":").append(jsonFloat(m.internalGain)).append(',')
+                append("\"captureScope\":\"").append(escapeJson(m.captureScope)).append("\"")
                 append('}')
             }
         }
@@ -197,6 +200,8 @@ object CustomModes {
             watermarkPosition = stringField("watermarkPosition", "BOTTOM_RIGHT") ?: return null,
             micGain = floatField("micGain", 1.0f) ?: return null,
             internalGain = floatField("internalGain", 1.0f) ?: return null,
+            captureScope = stringField(
+                "captureScope", CaptureScope.ENTIRE_SCREEN.name) ?: return null,
         )
     }
 
@@ -423,6 +428,7 @@ fun customModeFrom(
     watermarkPosition = watermarkPosition,
     micGain = settings.micGain,
     internalGain = settings.internalGain,
+    captureScope = settings.captureScope.name,
 )
 
 /**
@@ -442,4 +448,6 @@ fun CustomMode.applyTo(base: RecordingSettings): RecordingSettings = base.copy(
     facecamEnabled = facecamEnabled,
     micGain = if (micGain.isFinite()) micGain.coerceIn(0f, 10f) else base.micGain,
     internalGain = if (internalGain.isFinite()) internalGain.coerceIn(0f, 10f) else base.internalGain,
+    captureScope = CaptureScope.entries.firstOrNull { it.name == captureScope }
+        ?: base.captureScope,
 )

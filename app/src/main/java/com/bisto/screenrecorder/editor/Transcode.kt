@@ -44,6 +44,11 @@ import kotlin.math.roundToInt
  *   downscale — so it is slower than real time on some devices and loses
  *   a generation of quality; callers that need neither crop nor resize
  *   should prefer a sample-copy operation instead.
+ * - [autoZoom] is the same decode/GL/encode pipeline with a *moving*
+ *   crop: each frame's viewport comes from an [AutoZoomPlan] (captured
+ *   taps + manual keyframes) sampled at the frame's rebased timestamp,
+ *   and the GL quad's texture coordinates are updated per frame. Output
+ *   keeps the source aspect and size (optionally downscaled).
  * - [silenceTrim] keeps a list of time ranges (e.g. the non-silent parts
  *   found by an analyser) and concatenates them by sample copy, like
  *   [VideoEditorPro.mergeCopy] but within one file. No re-encode, so each
@@ -91,6 +96,88 @@ object Transcode {
         outName: String,
         onProgress: (Float) -> Unit = {},
         isCancelled: () -> Boolean = { false },
+    ): Result<Uri> = transcodeViewport(
+        context = context,
+        uri = uri,
+        aspect = aspect,
+        maxLongEdge = maxLongEdge,
+        outName = outName,
+        viewportProvider = null,
+        opLabel = "cropResize",
+        fallbackName = "recording_crop.mp4",
+        failurePrefix = "Crop/resize",
+        onProgress = onProgress,
+        isCancelled = isCancelled,
+    )
+
+    /**
+     * Export a copy that zooms into each tap / manual keyframe in [plan]
+     * and back out (see [AutoZoomPlan.viewportAt] for the camera path),
+     * re-encoded as H.264 with audio sample-copied, published as
+     * [outName] in Movies/ScreenRecorder. The output keeps the source
+     * aspect; [maxLongEdge] optionally downscales (<= 0 = full size,
+     * never upscales). The original is never modified, and a cancelled
+     * or failed export deletes its pending entry — same guarantees as
+     * [cropResize], which this shares its pipeline with.
+     *
+     * Frame timestamps fed to the plan are rebased so the earliest
+     * audio/video sample is ~0, matching the elapsed-time base tap
+     * capture uses; expect alignment within a frame or two, not sample
+     * exact. Fails immediately when [plan] has no keyframes.
+     */
+    fun autoZoom(
+        context: Context,
+        uri: Uri,
+        plan: AutoZoomPlan,
+        outName: String,
+        maxLongEdge: Int = 0,
+        onProgress: (Float) -> Unit = {},
+        isCancelled: () -> Boolean = { false },
+    ): Result<Uri> {
+        if (plan.isEmpty) {
+            return failure(
+                "autoZoom",
+                "No taps or manual keyframes to zoom into. Enable the " +
+                    "touch indicator before recording, or add a manual " +
+                    "keyframe in the editor.",
+            )
+        }
+        return transcodeViewport(
+            context = context,
+            uri = uri,
+            aspect = CropAspect.ORIGINAL,
+            maxLongEdge = maxLongEdge,
+            outName = outName,
+            viewportProvider = { timeMs -> plan.viewportAt(timeMs) },
+            opLabel = "autoZoom",
+            fallbackName = "recording_autozoom.mp4",
+            failurePrefix = "Auto-zoom",
+            onProgress = onProgress,
+            isCancelled = isCancelled,
+        )
+    }
+
+    /**
+     * Shared decode/GL/encode pipeline. With [viewportProvider] null the
+     * crop is the static centered [aspect] rectangle ([cropResize]);
+     * otherwise [aspect] is ignored, the output is the full display
+     * frame (optionally downscaled), and each frame's crop rectangle is
+     * `viewportProvider(rebasedFrameTimeMs)` in normalized display
+     * coordinates ([autoZoom]). A throwing provider falls back to the
+     * full frame for that frame rather than failing the export.
+     */
+    private fun transcodeViewport(
+        context: Context,
+        uri: Uri,
+        aspect: CropAspect,
+        maxLongEdge: Int,
+        outName: String,
+        viewportProvider: ((Long) -> ZoomViewport)?,
+        opLabel: String,
+        fallbackName: String,
+        failurePrefix: String,
+        onProgress: (Float) -> Unit,
+        isCancelled: () -> Boolean,
     ): Result<Uri> {
         var videoExtractor: MediaExtractor? = null
         var audioExtractor: MediaExtractor? = null
@@ -126,7 +213,7 @@ object Transcode {
                 }
             }
             if (videoIndex < 0) {
-                return failure("cropResize", "The recording has no video track to crop.")
+                return failure(opLabel, "The recording has no video track to crop.")
             }
             val srcFormat = videoEx.getTrackFormat(videoIndex)
             val srcMime = srcFormat.getString(MediaFormat.KEY_MIME).orEmpty()
@@ -134,7 +221,7 @@ object Transcode {
             val srcH = intOrNull(srcFormat, MediaFormat.KEY_HEIGHT) ?: 0
             if (srcW < 2 || srcH < 2) {
                 return failure(
-                    "cropResize",
+                    opLabel,
                     "Could not read the recording's frame size (${srcW}x$srcH).",
                 )
             }
@@ -145,12 +232,20 @@ object Transcode {
             val rotation = probeRotation(context, uri)
             val displayW = if (rotation == 90 || rotation == 270) srcH else srcW
             val displayH = if (rotation == 90 || rotation == 270) srcW else srcH
-            val rect = CropGeometry.cropRect(displayW, displayH, aspect)
+            // A viewport provider (auto-zoom) overrides the static
+            // aspect: output is the full display frame, cropped per
+            // frame by the provider's normalized rectangle.
+            val effectiveAspect = if (viewportProvider != null) {
+                CropAspect.ORIGINAL
+            } else {
+                aspect
+            }
+            val rect = CropGeometry.cropRect(displayW, displayH, effectiveAspect)
             val (outW, outH) =
-                CropGeometry.outputSize(displayW, displayH, aspect, maxLongEdge)
+                CropGeometry.outputSize(displayW, displayH, effectiveAspect, maxLongEdge)
             if (rect[2] <= 0 || rect[3] <= 0 || outW <= 0 || outH <= 0) {
                 return failure(
-                    "cropResize",
+                    opLabel,
                     "The recording (${displayW}x$displayH) is too small to crop.",
                 )
             }
@@ -181,12 +276,12 @@ object Transcode {
                 .filter { it >= 0 }.minOrNull() ?: 0L
 
             val pending = insertPendingVideo(
-                context, sanitizeOutName(outName, "recording_crop.mp4"))
+                context, sanitizeOutName(outName, fallbackName))
                 ?: return failure(
-                    "cropResize", "Could not create the output in Movies/ScreenRecorder.")
+                    opLabel, "Could not create the output in Movies/ScreenRecorder.")
             pendingUri = pending
             val pfdLocal = context.contentResolver.openFileDescriptor(pending, "w")
-                ?: return failure("cropResize", "Could not open the output file for writing.")
+                ?: return failure(opLabel, "Could not open the output file for writing.")
             pfd = pfdLocal
             val muxerLocal = MediaMuxer(
                 pfdLocal.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
@@ -388,6 +483,21 @@ object Transcode {
                         if (render) {
                             glLocal.awaitFrame { cancelled(isCancelled) }
                             val rebasedUs = (ptsUs - baseUs).coerceAtLeast(0)
+                            if (viewportProvider != null) {
+                                // Moving crop (auto-zoom): sample the
+                                // plan at this frame's rebased time and
+                                // retarget the GL quad. A broken
+                                // provider shows the full frame instead
+                                // of failing the whole export.
+                                val viewport = try {
+                                    viewportProvider(rebasedUs / 1000)
+                                } catch (_: Throwable) {
+                                    ZoomViewport.FULL_FRAME
+                                }
+                                glLocal.setTexCoords(
+                                    texCoordsForViewport(viewport, rotation),
+                                )
+                            }
                             glLocal.drawFrame(presentationTimeNs = rebasedUs * 1000)
                             framesRendered++
                             drainEncoder(0)
@@ -419,7 +529,7 @@ object Transcode {
             pumpAudio(Long.MAX_VALUE)
 
             if (framesRendered == 0) {
-                return failure("cropResize", "No video frames could be decoded.")
+                return failure(opLabel, "No video frames could be decoded.")
             }
             muxerLocal.stop()
             muxerStarted = false
@@ -432,8 +542,8 @@ object Transcode {
             Result.failure(IllegalStateException(e.message))
         } catch (t: Throwable) {
             failure(
-                "cropResize",
-                "Crop/resize failed: ${t.message ?: t.javaClass.simpleName}",
+                opLabel,
+                "$failurePrefix failed: ${t.message ?: t.javaClass.simpleName}",
                 t,
             )
         } finally {
@@ -732,11 +842,37 @@ object Transcode {
         displayW: Int,
         displayH: Int,
         rotation: Int,
+    ): FloatArray = texCoordsForNormalized(
+        left = rect[0].toFloat() / displayW,
+        top = rect[1].toFloat() / displayH,
+        right = (rect[0] + rect[2]).toFloat() / displayW,
+        bottom = (rect[1] + rect[3]).toFloat() / displayH,
+        rotation = rotation,
+    )
+
+    /**
+     * Texture coordinates sampling exactly [viewport] (normalized
+     * display space, clamped into the frame) — the per-frame auto-zoom
+     * counterpart of [texCoordsForCrop].
+     */
+    private fun texCoordsForViewport(
+        viewport: ZoomViewport,
+        rotation: Int,
     ): FloatArray {
-        val left = rect[0].toFloat() / displayW
-        val right = (rect[0] + rect[2]).toFloat() / displayW
-        val top = rect[1].toFloat() / displayH
-        val bottom = (rect[1] + rect[3]).toFloat() / displayH
+        val left = viewport.left.coerceIn(0f, 1f)
+        val top = viewport.top.coerceIn(0f, 1f)
+        val right = (viewport.left + viewport.width).coerceIn(left, 1f)
+        val bottom = (viewport.top + viewport.height).coerceIn(top, 1f)
+        return texCoordsForNormalized(left, top, right, bottom, rotation)
+    }
+
+    private fun texCoordsForNormalized(
+        left: Float,
+        top: Float,
+        right: Float,
+        bottom: Float,
+        rotation: Int,
+    ): FloatArray {
         val corners = arrayOf(
             left to bottom, right to bottom, // bottom-left, bottom-right
             left to top, right to top,       // top-left, top-right
@@ -1002,6 +1138,20 @@ private class GlCropRenderer(
         }
         surfaceTexture = st
         decoderSurface = Surface(st)
+    }
+
+    /**
+     * Retarget the quad's texture coordinates for the next [drawFrame]
+     * (auto-zoom's moving crop). [coords] must hold 8 floats in the same
+     * corner order as the constructor's; anything else is ignored so a
+     * bad provider result cannot corrupt the buffer. GL thread only,
+     * like [drawFrame].
+     */
+    fun setTexCoords(coords: FloatArray) {
+        if (coords.size != 8) return
+        texCoordBuffer.position(0)
+        texCoordBuffer.put(coords)
+        texCoordBuffer.position(0)
     }
 
     /** Clear the frame flag before releasing a decoder frame to render. */

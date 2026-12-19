@@ -128,6 +128,7 @@ class RecordingsRepository(private val context: Context) {
                 // this one's favorite flag or bookmarks.
                 setFavorite(name, false)
                 BookmarkStore.clear(context, name)
+                com.bisto.screenrecorder.core.TapEventStore.clear(context, name)
             }
             deleted
         } catch (_: Throwable) {
@@ -192,6 +193,7 @@ class RecordingsRepository(private val context: Context) {
                 }
                 BookmarkStore.renameRecording(context, oldName, displayName)
                 com.bisto.screenrecorder.core.SmartStore.renameRecording(context, oldName, displayName)
+                com.bisto.screenrecorder.core.TapEventStore.renameRecording(context, oldName, displayName)
             }
             updated
         } catch (_: Throwable) {

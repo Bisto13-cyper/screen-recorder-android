@@ -111,7 +111,12 @@ pub fn estimate_bytes(duration_sec: f64, video_bps: u64, audio_bps: u64) -> u64 
 /// outside that range are clamped).
 ///
 /// Based on bits-per-pixel-per-frame (0.08 / 0.14 / 0.22), rounded to the
-/// nearest 100 kbit/s and clamped to 400 kbit/s..=50 Mbit/s.
+/// nearest 100 kbit/s and clamped to 400 kbit/s..=100 Mbit/s. The cap was
+/// raised from 50 Mbit/s so 4K30/60 is not starved (4K60 high wants
+/// ~110 Mbit/s by the raw formula and lands on the cap). Above 60 fps,
+/// temporal redundancy means extra frames need fewer bits, so fps is
+/// discounted (90 -> 78 effective, 120 -> 96) instead of scaling linearly;
+/// 4K120 therefore also lands on the cap rather than asking for ~220.
 /// Returns 0 for non-positive width/height/fps.
 pub fn recommended_bitrate(width: i32, height: i32, fps: i32, quality: i32) -> i32 {
     if width <= 0 || height <= 0 || fps <= 0 {
@@ -123,9 +128,10 @@ pub fn recommended_bitrate(width: i32, height: i32, fps: i32, quality: i32) -> i
         _ => 0.22,
     };
     let fps = fps.clamp(1, 120) as f64;
-    let raw = width as f64 * height as f64 * fps * bpp;
+    let effective_fps = if fps <= 60.0 { fps } else { 60.0 + (fps - 60.0) * 0.6 };
+    let raw = width as f64 * height as f64 * effective_fps * bpp;
     let rounded = (raw / 100_000.0).round() * 100_000.0;
-    rounded.clamp(400_000.0, 50_000_000.0) as i32
+    rounded.clamp(400_000.0, 100_000_000.0) as i32
 }
 
 /// Make a user-supplied name safe to use as a single file name.
@@ -357,7 +363,20 @@ mod tests {
         // Quality clamps, fps clamps, floor/ceiling apply
         assert_eq!(recommended_bitrate(1920, 1080, 30, 99), recommended_bitrate(1920, 1080, 30, 2));
         assert_eq!(recommended_bitrate(320, 240, 15, 0), 400_000);
-        assert_eq!(recommended_bitrate(7680, 4320, 120, 2), 50_000_000);
+        assert_eq!(recommended_bitrate(7680, 4320, 120, 2), 100_000_000);
+        // 4K scaling: 30 fps high is uncapped (~54.7M), 60/120 hit the cap
+        // instead of the old 50M ceiling that starved 4K.
+        assert_eq!(recommended_bitrate(3840, 2160, 30, 2), 54_700_000);
+        assert_eq!(recommended_bitrate(3840, 2160, 60, 2), 100_000_000);
+        assert_eq!(recommended_bitrate(3840, 2160, 120, 2), 100_000_000);
+        assert_eq!(recommended_bitrate(3840, 2160, 60, 1), 69_700_000);
+        // >60 fps is discounted, not linear: 1080p120 high uses 96
+        // effective fps (~43.8M), less than double the 60 fps value.
+        assert_eq!(recommended_bitrate(1920, 1080, 120, 2), 43_800_000);
+        assert!(recommended_bitrate(1920, 1080, 120, 2)
+            < 2 * recommended_bitrate(1920, 1080, 60, 2));
+        assert!(recommended_bitrate(1920, 1080, 90, 2)
+            > recommended_bitrate(1920, 1080, 60, 2));
         // Invalid input
         assert_eq!(recommended_bitrate(0, 1080, 30, 1), 0);
         assert_eq!(recommended_bitrate(1920, -1, 30, 1), 0);

@@ -6,10 +6,13 @@ import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.os.Build
 import android.os.Environment
 import android.os.StatFs
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -46,6 +49,8 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.bisto.screenrecorder.NativeCore
 import com.bisto.screenrecorder.core.AudioSource
+import com.bisto.screenrecorder.core.CaptureScope
+import com.bisto.screenrecorder.core.EncoderCapabilityQuery
 import com.bisto.screenrecorder.core.Format
 import com.bisto.screenrecorder.core.ModePreset
 import com.bisto.screenrecorder.core.Quality
@@ -211,18 +216,126 @@ fun RecordTab(
 
         // ---- capture options ----
         SectionTitle("Capture")
+
+        // Capture scope: entire screen vs single app (Android 14+).
+        val singleAppSupported = RecordingSettings.captureScopeSupported(
+            CaptureScope.SINGLE_APP, Build.VERSION.SDK_INT)
+        Card(colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+            modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(vertical = 6.dp)) {
+                for (scope in CaptureScope.entries) {
+                    val scopeEnabled = !active &&
+                        (scope == CaptureScope.ENTIRE_SCREEN || singleAppSupported)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(
+                            selected = settings.captureScope == scope,
+                            onClick = {
+                                if (scopeEnabled) onSettingsChange(
+                                    settings.copy(captureScope = scope))
+                            },
+                            enabled = scopeEnabled,
+                        )
+                        Column(Modifier.padding(vertical = 6.dp)) {
+                            Text(scope.label, fontWeight = FontWeight.SemiBold)
+                            Text(scope.description, color = LeklaroColors.Muted,
+                                fontSize = 12.sp)
+                            if (scope == CaptureScope.SINGLE_APP &&
+                                !singleAppSupported) {
+                                Text("Unavailable: needs Android 14 or newer " +
+                                    "(this device is Android " +
+                                    "${Build.VERSION.RELEASE}). Entire-screen " +
+                                    "capture is used instead.",
+                                    color = LeklaroColors.Warning, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (settings.captureScope == CaptureScope.SINGLE_APP &&
+            singleAppSupported) {
+            Card(colors = CardDefaults.cardColors(
+                containerColor = LeklaroColors.Panel2),
+                modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("Single-app capture — please note",
+                        fontWeight = FontWeight.SemiBold)
+                    Text("• Android asks which app to record; you can still " +
+                        "choose the entire screen there instead.",
+                        color = LeklaroColors.Muted, fontSize = 13.sp)
+                    Text("• Notifications and other apps stay private — " +
+                        "they are not in the video.",
+                        color = LeklaroColors.Muted, fontSize = 13.sp)
+                    Text("• The floating bubble, drawing, facecam, live " +
+                        "captions and watermark are separate windows: they " +
+                        "still work as controls, but may NOT appear in a " +
+                        "single-app recording.",
+                        color = LeklaroColors.Warning, fontSize = 13.sp)
+                    Text("• If the app is hidden or resized, recording " +
+                        "continues at the original size; frames may freeze " +
+                        "while it is in the background.",
+                        color = LeklaroColors.Muted, fontSize = 13.sp)
+                }
+            }
+        }
+
+        // Encoder capability (null = unknown: nothing is disabled, the
+        // service's fallback ladder still protects the start).
+        val capability = remember { EncoderCapabilityQuery.queryAvc() }
+        val metrics = context.resources.displayMetrics
+        fun encodeSizeFor(resolution: Resolution): Pair<Int, Int> =
+            settings.copy(resolution = resolution)
+                .encodeSize(metrics.widthPixels, metrics.heightPixels)
+        val (currentEncW, currentEncH) = encodeSizeFor(settings.resolution)
+        // Resolution chips are judged at up to 60 fps and fps chips at the
+        // current size, so one axis never disables the whole other row.
+        val resolutionVerdicts = Resolution.entries.map { resolution ->
+            val (w, h) = encodeSizeFor(resolution)
+            capability?.supports(w, h, minOf(settings.fps, 60))
+        }
+        val fpsVerdicts = RecordingSettings.FPS_OPTIONS.map { fps ->
+            capability?.supports(currentEncW, currentEncH, fps)
+        }
         ChipRow(
             label = "Resolution",
             options = Resolution.entries.map { it.label },
             selectedIndex = Resolution.entries.indexOf(settings.resolution),
             enabled = !active,
+            optionEnabled = resolutionVerdicts.map { it?.supported ?: true },
         ) { onSettingsChange(settings.copy(resolution = Resolution.entries[it])) }
+        CapabilityReasons(
+            labels = Resolution.entries.map { it.label },
+            verdicts = resolutionVerdicts,
+        )
+        if (settings.resolution == Resolution.P2160 &&
+            maxOf(metrics.widthPixels, metrics.heightPixels) < 3840) {
+            Text("Your display is ${metrics.widthPixels}×${metrics.heightPixels}, " +
+                "so 4K records at that size — capture is never upscaled.",
+                color = LeklaroColors.Muted, fontSize = 13.sp)
+        }
         ChipRow(
             label = "Frame rate",
             options = RecordingSettings.FPS_OPTIONS.map { "$it fps" },
             selectedIndex = RecordingSettings.FPS_OPTIONS.indexOf(settings.fps),
             enabled = !active,
+            optionEnabled = fpsVerdicts.map { it?.supported ?: true },
         ) { onSettingsChange(settings.copy(fps = RecordingSettings.FPS_OPTIONS[it])) }
+        CapabilityReasons(
+            labels = RecordingSettings.FPS_OPTIONS.map { "$it fps" },
+            verdicts = fpsVerdicts,
+        )
+        val currentVerdict = capability?.supports(
+            currentEncW, currentEncH, settings.fps)
+        if (currentVerdict?.supported == false) {
+            Text("⚠ ${settings.resolution.label} at ${settings.fps} fps: " +
+                "${currentVerdict.reason}. Recording will step down " +
+                "automatically (1080p/60 → 720p/30), same audio.",
+                color = LeklaroColors.Warning, fontSize = 13.sp)
+        }
         ChipRow(
             label = "Quality",
             options = Quality.entries.map { it.label },
@@ -267,8 +380,7 @@ fun RecordTab(
         }
 
         // ---- storage / estimate ----
-        val metrics = context.resources.displayMetrics
-        val (encW, encH) = settings.encodeSize(metrics.widthPixels, metrics.heightPixels)
+        val (encW, encH) = currentEncW to currentEncH
         val bitrate = settings.videoBitrate(encW, encH)
         val perMinute = NativeCore.estimateBytesSafe(
             60.0, bitrate.toLong(),
@@ -294,6 +406,10 @@ fun RecordTab(
                 Text("Free storage: ${Format.bytes(freeBytes)} • " +
                     "Saves to Movies/ScreenRecorder",
                     color = LeklaroColors.Muted, fontSize = 13.sp)
+                RecordingSettings.highLoadWarning(
+                    settings.resolution, settings.fps, encW, encH)?.let { warning ->
+                    Text(warning, color = LeklaroColors.Warning, fontSize = 13.sp)
+                }
                 if (settings.freeWarnMb > 0 && freeBytes in 0 until
                     settings.freeWarnMb.toLong() * 1024 * 1024) {
                     Text("⚠ Free space is below your ${settings.freeWarnMb} MB " +
@@ -334,26 +450,47 @@ internal fun SectionTitle(text: String) {
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ChipRow(
     label: String,
     options: List<String>,
     selectedIndex: Int,
     enabled: Boolean = true,
+    optionEnabled: List<Boolean> = options.map { true },
     onSelect: (Int) -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(label, color = LeklaroColors.Muted, fontSize = 13.sp)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        // FlowRow: resolution (5) and fps (5) rows wrap instead of
+        // overflowing narrow screens.
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
             options.forEachIndexed { index, option ->
                 FilterChip(
                     selected = index == selectedIndex,
                     onClick = { onSelect(index) },
-                    enabled = enabled,
+                    enabled = enabled && optionEnabled.getOrElse(index) { true },
                     label = { Text(option) },
                 )
             }
         }
+    }
+}
+
+/** Why some chips above are disabled (encoder limits), if any. */
+@Composable
+private fun CapabilityReasons(
+    labels: List<String>,
+    verdicts: List<com.bisto.screenrecorder.core.CapabilityVerdict?>,
+) {
+    val disabled = labels.zip(verdicts)
+        .filter { (_, verdict) -> verdict?.supported == false }
+    for ((label, verdict) in disabled) {
+        Text("$label unavailable: ${verdict?.reason}",
+            color = LeklaroColors.Muted, fontSize = 12.sp)
     }
 }
 

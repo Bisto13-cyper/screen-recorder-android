@@ -12,6 +12,7 @@ import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.Gravity
 import android.view.View
@@ -21,12 +22,23 @@ import android.view.animation.DecelerateInterpolator
 import com.bisto.screenrecorder.core.CrashLog
 import com.bisto.screenrecorder.core.RecorderPhase
 import com.bisto.screenrecorder.core.RecorderState
+import com.bisto.screenrecorder.core.RecorderUiState
+import com.bisto.screenrecorder.core.TapEvent
+import com.bisto.screenrecorder.core.TapEventStore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
 /**
  * Optional touch indicator: draws a short expanding ring where the user
  * taps, so viewers of a tutorial recording can see the touches. The ring
  * is an ordinary non-touchable overlay window, so MediaProjection burns it
- * into the recording.
+ * into the recording. The same tap also becomes an auto-zoom marker
+ * (time + normalized centre, see [TapEventStore]) so the editor can
+ * export a copy that zooms into each tap.
  *
  * ## Privacy
  * - **Off by default.** Android accessibility services can only be turned
@@ -42,8 +54,12 @@ import com.bisto.screenrecorder.core.RecorderState
  *   on-screen bounds rectangle of the tapped element, used solely to place
  *   the ring, and the node is recycled immediately.
  * - **Recording only.** Events are ignored unless
- *   [RecorderState] is in [RecorderPhase.RECORDING], so enabling the
- *   service does nothing at all outside an active recording.
+ *   [RecorderState] is in [RecorderPhase.RECORDING] *and* the in-app
+ *   touch-indicator toggle is on for that recording, so enabling the
+ *   service does nothing at all outside an active recording. While
+ *   recording, each tap's elapsed time and normalized centre are stored
+ *   in app-private storage (`filesDir/taps/`) as auto-zoom markers —
+ *   nothing else about the tap or the tapped element is kept.
  *
  * ## Honest limits of the coordinates (read before relying on this)
  * Accessibility events do **not** carry raw touch coordinates — there is
@@ -57,8 +73,10 @@ import com.bisto.screenrecorder.core.RecorderState
  * Privacy tradeoff, disclosed in-app and in the Android service
  * description: `canRetrieveWindowContent="true"` means the service is
  * technically *able* to retrieve window content. This code reads only
- * the bounds rectangle, never text/content, stores nothing, and also
- * requires the in-app touch-indicator toggle for the current recording.
+ * the bounds rectangle, never text/content, stores only the tap time
+ * and normalized centre as auto-zoom markers (app-private, deleted with
+ * the app's data), and also requires the in-app touch-indicator toggle
+ * for the current recording.
  */
 class TouchIndicatorService : AccessibilityService() {
 
@@ -71,6 +89,22 @@ class TouchIndicatorService : AccessibilityService() {
     private var lastRingCenterY = Int.MIN_VALUE
     private var lastRingAtMs = 0L
 
+    // Auto-zoom tap capture. The state collector runs on the main
+    // thread, same as accessibility events, so these fields need no
+    // synchronization; TapEventStore has its own lock regardless.
+    private var stateScope: CoroutineScope? = null
+    private var stateJob: Job? = null
+    private var previousPhase: RecorderPhase? = null
+    private var collectingTaps = false
+
+    // Elapsed-clock anchor: RecorderState.elapsedMs only updates every
+    // ~250 ms (the recorder's timer), so a tap's time is extrapolated
+    // from the last emission: anchorElapsedMs + (now - anchorRealtimeMs).
+    // elapsedMs is pause-aware, and the anchor is refreshed on resume,
+    // so paused time never leaks into tap times.
+    private var anchorElapsedMs = 0L
+    private var anchorRealtimeMs = 0L
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         try {
@@ -78,6 +112,89 @@ class TouchIndicatorService : AccessibilityService() {
         } catch (t: Throwable) {
             CrashLog.logError("TouchIndicatorService.onServiceConnected", t)
         }
+        try {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+            stateScope = scope
+            stateJob = scope.launch {
+                RecorderState.state.collect { state -> onRecorderState(state) }
+            }
+        } catch (t: Throwable) {
+            // Rings still work without the collector; taps just are not
+            // captured for auto-zoom.
+            CrashLog.logError("TouchIndicatorService.stateCollector", t)
+        }
+    }
+
+    /**
+     * Drive the tap session from recording phase transitions. The
+     * in-progress file name is not exposed by [RecorderState], so taps
+     * collect into TapEventStore's pending file and are claimed under
+     * the saved name when it appears (see TapEventStore KDoc).
+     */
+    private fun onRecorderState(state: RecorderUiState) {
+        try {
+            val previous = previousPhase
+            previousPhase = state.phase
+            when (state.phase) {
+                RecorderPhase.RECORDING -> {
+                    if (previous != RecorderPhase.RECORDING &&
+                        previous != RecorderPhase.PAUSED
+                    ) {
+                        // A new recording started (or this service
+                        // connected mid-recording: the collector's first
+                        // emission replays the current state).
+                        collectingTaps = state.touchIndicatorEnabled
+                        if (collectingTaps) TapEventStore.beginSession(this)
+                    }
+                    // Timer tick, resume, or start: refresh the anchor.
+                    // On resume elapsedMs is still the frozen pre-pause
+                    // value, which is exactly the right base.
+                    anchorElapsedMs = state.elapsedMs
+                    anchorRealtimeMs = SystemClock.elapsedRealtime()
+                }
+                RecorderPhase.PAUSED -> {
+                    if (previous == RecorderPhase.RECORDING && collectingTaps) {
+                        TapEventStore.flush(this)
+                    }
+                }
+                RecorderPhase.STOPPING -> {
+                    if (collectingTaps) TapEventStore.flush(this)
+                }
+                RecorderPhase.IDLE -> {
+                    if (collectingTaps) {
+                        val name = state.lastSavedName
+                        if (!name.isNullOrBlank()) {
+                            TapEventStore.finishSession(this, name)
+                        } else {
+                            // Stopped without a saved name: nothing to
+                            // attach the taps to.
+                            TapEventStore.discardSession(this)
+                        }
+                        collectingTaps = false
+                    }
+                }
+                RecorderPhase.ERROR -> {
+                    if (collectingTaps) {
+                        TapEventStore.discardSession(this)
+                        collectingTaps = false
+                    }
+                }
+                RecorderPhase.COUNTDOWN -> Unit // session starts at RECORDING
+            }
+        } catch (t: Throwable) {
+            CrashLog.logError("TouchIndicatorService.onRecorderState", t)
+        }
+    }
+
+    /** Pause-aware recording elapsed time at this moment, in ms. */
+    private fun tapElapsedMs(state: RecorderUiState): Long {
+        val estimated = if (anchorRealtimeMs > 0) {
+            anchorElapsedMs +
+                (SystemClock.elapsedRealtime() - anchorRealtimeMs)
+        } else {
+            state.elapsedMs
+        }
+        return estimated.coerceAtLeast(0)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -133,6 +250,20 @@ class TouchIndicatorService : AccessibilityService() {
             lastRingCenterY = centerY
             lastRingAtMs = nowMs
 
+            // Auto-zoom marker for this tap (after dedupe, so one
+            // physical tap is one marker). Normalized by the current
+            // display size; the store no-ops when no session is active.
+            if (metrics.widthPixels > 0 && metrics.heightPixels > 0) {
+                TapEventStore.recordTap(
+                    this,
+                    TapEvent(
+                        timeMs = tapElapsedMs(state),
+                        xNorm = centerX.toFloat() / metrics.widthPixels,
+                        yNorm = centerY.toFloat() / metrics.heightPixels,
+                    ),
+                )
+            }
+
             // Accessibility callbacks normally arrive on the main thread,
             // but post anyway so window mutation is main-thread by rule,
             // matching the other overlays.
@@ -155,6 +286,20 @@ class TouchIndicatorService : AccessibilityService() {
 
     override fun onDestroy() {
         clearRings()
+        // Flush (do not discard) any in-progress tap session: if the
+        // recording still saves, the editor can rescue the pending file.
+        try {
+            if (collectingTaps) TapEventStore.flush(this)
+        } catch (_: Throwable) {
+        }
+        collectingTaps = false
+        try {
+            stateJob?.cancel()
+            stateScope?.cancel()
+        } catch (_: Throwable) {
+        }
+        stateJob = null
+        stateScope = null
         windowManager = null
         super.onDestroy()
     }

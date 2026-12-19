@@ -51,10 +51,15 @@ import com.bisto.screenrecorder.core.ChapterHeuristic
 import com.bisto.screenrecorder.core.Format
 import com.bisto.screenrecorder.core.SmartMeta
 import com.bisto.screenrecorder.core.SmartStore
+import com.bisto.screenrecorder.core.TapEvent
+import com.bisto.screenrecorder.core.TapEventStore
 import com.bisto.screenrecorder.core.TranscriptCodec
 import com.bisto.screenrecorder.core.TranscriptSegment
+import com.bisto.screenrecorder.editor.AutoZoom
 import com.bisto.screenrecorder.editor.CropAspect
 import com.bisto.screenrecorder.editor.Transcode
+import com.bisto.screenrecorder.editor.ZoomKeyframe
+import com.bisto.screenrecorder.editor.ZoomKeyframeSource
 import com.bisto.screenrecorder.editor.VideoEditor
 import com.bisto.screenrecorder.editor.VideoEditorPro
 import com.bisto.screenrecorder.library.RecordingsRepository
@@ -107,6 +112,17 @@ fun EditorTab(
     var cropMaxEdge by remember(item.uri) { mutableStateOf(0) }
     var exportCancelled by remember { mutableStateOf(false) }
     var editingSegment by remember { mutableStateOf<TranscriptSegment?>(null) }
+    // Auto-zoom: captured tap markers + manual keyframes (session only).
+    var tapEvents by remember(item.uri) { mutableStateOf<List<TapEvent>>(emptyList()) }
+    var manualKeyframes by remember(item.uri) {
+        mutableStateOf<List<ZoomKeyframe>>(emptyList())
+    }
+    var zoomLevel by remember(item.uri) { mutableFloatStateOf(2f) }
+    var zoomHoldMs by remember(item.uri) {
+        mutableLongStateOf(AutoZoom.DEFAULT_HOLD_MS)
+    }
+    var manualX by remember(item.uri) { mutableFloatStateOf(0.5f) }
+    var manualY by remember(item.uri) { mutableFloatStateOf(0.5f) }
     var newTag by remember(item.uri) { mutableStateOf("") }
     var mergeWith by remember(item.uri) { mutableStateOf<RecordingItem?>(null) }
 
@@ -123,6 +139,9 @@ fun EditorTab(
         }
         smartMeta = withContext(Dispatchers.IO) {
             SmartStore.loadMeta(context, item.name)
+        }
+        tapEvents = withContext(Dispatchers.IO) {
+            TapEventStore.loadForRecording(context, item.name, item.dateAddedSec)
         }
         mergeCandidates = withContext(Dispatchers.IO) {
             try {
@@ -738,6 +757,217 @@ fun EditorTab(
                     },
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text("🔇 Export without long silences") }
+            }
+        }
+
+        // ---- Auto-zoom on taps ----
+        Card(
+            colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Auto-zoom on taps", fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp)
+                Text(
+                    "Export a copy that smoothly zooms into each tap (and " +
+                        "manual keyframe), holds, then zooms back out. " +
+                        "Nearby taps pan instead of zooming out and in. " +
+                        "The preview above does not show the zoom; the " +
+                        "original is kept.",
+                    color = LeklaroColors.Muted, fontSize = 13.sp,
+                )
+
+                if (tapEvents.isEmpty() && manualKeyframes.isEmpty()) {
+                    Text(
+                        "No tap markers for this recording. Enable the " +
+                            "touch indicator before recording (Settings " +
+                            "→ touch indicator, plus the accessibility " +
+                            "service) so taps are captured — or add " +
+                            "manual keyframes below.",
+                        color = LeklaroColors.Muted, fontSize = 13.sp,
+                    )
+                } else {
+                    Text(
+                        "${tapEvents.size} tap marker(s), " +
+                            "${manualKeyframes.size} manual keyframe(s). " +
+                            "Tap one to seek.",
+                        color = LeklaroColors.Muted, fontSize = 13.sp,
+                    )
+                    for (tap in tapEvents.take(50)) {
+                        TextButton(onClick = { seekTo(tap.timeMs) }) {
+                            Text(
+                                "👆 ${Format.duration(tap.timeMs)}  " +
+                                    "x ${(tap.xNorm * 100).toInt()}% · " +
+                                    "y ${(tap.yNorm * 100).toInt()}%",
+                                color = LeklaroColors.Cyan,
+                            )
+                        }
+                    }
+                    if (tapEvents.size > 50) {
+                        Text("… ${tapEvents.size - 50} more tap markers",
+                            color = LeklaroColors.Muted, fontSize = 12.sp)
+                    }
+                }
+
+                Text("Zoom level", fontWeight = FontWeight.SemiBold)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for (level in AutoZoom.ZOOM_LEVELS) {
+                        FilterChip(
+                            selected = zoomLevel == level,
+                            onClick = { zoomLevel = level },
+                            label = { Text("${level}×") },
+                        )
+                    }
+                }
+                Text("Hold at each tap", fontWeight = FontWeight.SemiBold)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for ((label, hold) in listOf(
+                        "0.6s" to 600L, "0.9s" to 900L,
+                        "1.5s" to 1_500L, "2.5s" to 2_500L,
+                    )) {
+                        FilterChip(
+                            selected = zoomHoldMs == hold,
+                            onClick = { zoomHoldMs = hold },
+                            label = { Text(label) },
+                        )
+                    }
+                }
+
+                Text("Manual keyframe position", fontWeight = FontWeight.SemiBold)
+                // 3x3 quick-pick grid, then fine X/Y sliders.
+                for ((rowY, rowLabels) in listOf(
+                    0.25f to listOf("↖", "↑", "↗"),
+                    0.5f to listOf("←", "●", "→"),
+                    0.75f to listOf("↙", "↓", "↘"),
+                )) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for ((colX, label) in listOf(0.25f, 0.5f, 0.75f)
+                            .zip(rowLabels)) {
+                            FilterChip(
+                                selected = manualX == colX && manualY == rowY,
+                                onClick = { manualX = colX; manualY = rowY },
+                                label = { Text(label) },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+                Text("X ${(manualX * 100).toInt()}%",
+                    color = LeklaroColors.Muted, fontSize = 13.sp)
+                Slider(
+                    value = manualX,
+                    onValueChange = { manualX = it },
+                    valueRange = 0f..1f,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text("Y ${(manualY * 100).toInt()}%",
+                    color = LeklaroColors.Muted, fontSize = 13.sp)
+                Slider(
+                    value = manualY,
+                    onValueChange = { manualY = it },
+                    valueRange = 0f..1f,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedButton(
+                    enabled = !busy,
+                    onClick = {
+                        val keyframe = ZoomKeyframe(
+                            timeMs = positionMs,
+                            centerX = manualX,
+                            centerY = manualY,
+                            zoom = zoomLevel,
+                            holdMs = zoomHoldMs,
+                            source = ZoomKeyframeSource.MANUAL,
+                        )
+                        // One manual keyframe per moment: re-adding at
+                        // the same playhead replaces the old one.
+                        manualKeyframes = (manualKeyframes.filter {
+                            it.timeMs != keyframe.timeMs
+                        } + keyframe).sortedBy { it.timeMs }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("＋ Add keyframe at ${Format.duration(positionMs)}")
+                }
+                for (keyframe in manualKeyframes) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(
+                            onClick = { seekTo(keyframe.timeMs) },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(
+                                "🎯 ${Format.duration(keyframe.timeMs)}  " +
+                                    "x ${(keyframe.centerX * 100).toInt()}% · " +
+                                    "y ${(keyframe.centerY * 100).toInt()}% · " +
+                                    "${keyframe.zoom}×",
+                                color = LeklaroColors.Cyan,
+                            )
+                        }
+                        TextButton(onClick = {
+                            manualKeyframes =
+                                manualKeyframes.filter { it !== keyframe }
+                        }) {
+                            Text("✕", color = LeklaroColors.RecordRed)
+                        }
+                    }
+                }
+                if (manualKeyframes.isNotEmpty()) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(onClick = { manualKeyframes = emptyList() }) {
+                            Text("Clear manual keyframes")
+                        }
+                        Text(
+                            "Manual keyframes are kept for this editing " +
+                                "session only.",
+                            color = LeklaroColors.Muted, fontSize = 12.sp,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+
+                Button(
+                    enabled = !busy &&
+                        (tapEvents.isNotEmpty() || manualKeyframes.isNotEmpty()),
+                    onClick = {
+                        val plan = AutoZoom.plan(
+                            taps = tapEvents,
+                            manual = manualKeyframes,
+                            zoom = zoomLevel,
+                            holdMs = zoomHoldMs,
+                        )
+                        val outName = item.name.removeSuffix(".mp4") +
+                            "_autozoom.mp4"
+                        runExport(
+                            workingMessage = "Exporting auto-zoom copy…",
+                            successMessage =
+                                "Saved $outName to Movies/ScreenRecorder.",
+                        ) { onProgress ->
+                            Transcode.autoZoom(
+                                context, item.uri, plan, outName,
+                                onProgress = onProgress,
+                                isCancelled = { exportCancelled })
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("🔍 Export auto-zoom copy") }
+
+                if (busy) {
+                    if (progress > 0f) {
+                        LinearProgressIndicator(
+                            progress = { progress },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    } else {
+                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                    }
+                    OutlinedButton(onClick = { exportCancelled = true }) {
+                        Text("Cancel export")
+                    }
+                }
             }
         }
 
