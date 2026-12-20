@@ -197,7 +197,9 @@ fun BubbleSection(settings: RecordingSettings, onChange: (RecordingSettings) -> 
                 }
             }
 
-            if (settings.bubbleMode == BubbleMode.AUTO_HIDE) {
+            if (settings.bubbleMode != BubbleMode.ALWAYS) {
+                // AUTO_HIDE shrinks to the dot and a woken HIDDEN bubble
+                // re-hides, both after this idle timeout.
                 Text("${tr(StrKey.BUBBLE_IDLE)} ${settings.bubbleIdleSeconds}s",
                     fontWeight = FontWeight.SemiBold)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -272,9 +274,20 @@ fun BubbleSection(settings: RecordingSettings, onChange: (RecordingSettings) -> 
             }
 
             Text(tr(StrKey.BUBBLE_BUTTONS), fontWeight = FontWeight.SemiBold)
+            Text("At least one of Pause / Stop stays on, so the bubble " +
+                "can always pause or end the recording.",
+                color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
             for (button in BubbleButton.entries) {
+                // The last remaining Pause/Stop cannot be unchecked.
+                val controlsOn = listOf(BubbleButton.PAUSE, BubbleButton.STOP)
+                    .count { it in settings.bubbleButtons }
+                val isLastControl = controlsOn <= 1 &&
+                    button in settings.bubbleButtons &&
+                    (button == BubbleButton.PAUSE ||
+                        button == BubbleButton.STOP)
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(
+                        enabled = !isLastControl,
                         checked = button in settings.bubbleButtons,
                         onCheckedChange = { checked ->
                             val next = if (checked) settings.bubbleButtons + button

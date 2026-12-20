@@ -11,6 +11,7 @@ import com.bisto.screenrecorder.editor.ExportPresets
 import com.bisto.screenrecorder.editor.FilterPreset
 import com.bisto.screenrecorder.editor.TextOverlay
 import com.bisto.screenrecorder.editor.TimeMap
+import com.bisto.screenrecorder.editor.AudioWaveform
 import com.bisto.screenrecorder.editor.TimelineThumbnails
 import com.bisto.screenrecorder.editor.UndoStack
 import com.bisto.screenrecorder.editor.WaveformAccumulator
@@ -55,6 +56,29 @@ class EditorEfficiencyTest {
         // Over-range samples clamp to 1.
         val clamped = WaveformMath.bucketPeaks(floatArrayOf(2.5f), 1)
         assertEquals(1f, clamped[0], 0.0001f)
+    }
+
+    @Test
+    fun waveformCacheFormatIsLocaleIndependent() {
+        // Regression: "%.4f".format under a comma-decimal locale wrote
+        // "0,5000", corrupting the comma-joined cache. Encode must
+        // always use '.' and round-trip through decode.
+        val previous = java.util.Locale.getDefault()
+        try {
+            java.util.Locale.setDefault(java.util.Locale.GERMANY)
+            val encoded = AudioWaveform.encodePeaks(
+                floatArrayOf(0.5f, 0.25f, 1f, 0f))
+            assertEquals("0.5000,0.2500,1.0000,0.0000", encoded)
+            val decoded = AudioWaveform.decodePeaks(encoded, buckets = 4)
+            assertNotNull(decoded)
+            assertEquals(0.5f, decoded!![0], 0.0001f)
+            assertEquals(1f, decoded[2], 0.0001f)
+            // Wrong bucket count / junk does not decode.
+            assertNull(AudioWaveform.decodePeaks(encoded, buckets = 3))
+            assertNull(AudioWaveform.decodePeaks("junk", buckets = 1))
+        } finally {
+            java.util.Locale.setDefault(previous)
+        }
     }
 
     @Test
@@ -212,6 +236,67 @@ class EditorEfficiencyTest {
         // Now the survivor cannot be deleted either.
         assertEquals(split,
             EditOps.rippleDeleteSegmentAt(split, 7_500, 10_000))
+    }
+
+    @Test
+    fun keepRangesAfterRemovingSplitNextToDeletedSegment() {
+        // Splits at 5s/10s of 15s, middle ripple-deleted, then a split
+        // removed: the deleted 5s must still be cut exactly (the old
+        // segment-centre marking kept or dropped 10s wholesale).
+        var session = EditSession()
+        session = EditOps.addSplit(session, 5_000, 15_000)
+        session = EditOps.addSplit(session, 10_000, 15_000)
+        session = EditOps.rippleDeleteSegmentAt(session, 7_500, 15_000)
+        assertEquals(
+            listOf(0L..5_000L, 10_000L..15_000L),
+            session.keepRanges(15_000))
+
+        val removedLeft = EditOps.removeSplit(session, 5_000)
+        assertEquals(
+            listOf(0L..5_000L, 10_000L..15_000L),
+            removedLeft.keepRanges(15_000))
+        // Merged 0-10s segment is partly (not fully) deleted.
+        val mergedLeft = removedLeft.segments(15_000)
+        assertEquals(2, mergedLeft.size)
+        assertFalse(mergedLeft[0].deleted)
+        assertTrue(mergedLeft[0].partiallyDeleted)
+
+        val removedRight = EditOps.removeSplit(session, 10_000)
+        assertEquals(
+            listOf(0L..5_000L, 10_000L..15_000L),
+            removedRight.keepRanges(15_000))
+        val mergedRight = removedRight.segments(15_000)
+        assertFalse(mergedRight[1].deleted)
+        assertTrue(mergedRight[1].partiallyDeleted)
+
+        // Removing both splits: still exactly the middle cut out.
+        val noSplits = EditOps.removeSplit(removedLeft, 10_000)
+        assertEquals(
+            listOf(0L..5_000L, 10_000L..15_000L),
+            noSplits.keepRanges(15_000))
+
+        // Restore on a partly deleted merged segment brings it back.
+        val restored = EditOps.restoreSegmentAt(removedLeft, 2_500, 15_000)
+        assertEquals(listOf(0L..15_000L), restored.keepRanges(15_000))
+    }
+
+    @Test
+    fun keepRangesSubtractsPartialOverlapsAndTrim() {
+        // Deleted range straddling the trim edges / overlapping splits.
+        val session = EditSession(
+            trimStartMs = 2_000, trimEndMs = 12_000,
+            splitPointsMs = listOf(6_000),
+            deletedRanges = listOf(
+                DeletedRange(0, 3_000), DeletedRange(5_000, 7_000),
+                DeletedRange(11_000, 20_000)))
+        assertEquals(
+            listOf(3_000L..5_000L, 7_000L..11_000L),
+            session.keepRanges(15_000))
+        // Everything deleted -> empty (export must refuse).
+        val allGone = EditSession(
+            deletedRanges = listOf(DeletedRange(0, 15_000)))
+        assertTrue(allGone.keepRanges(15_000).isEmpty())
+        assertTrue(allGone.segments(15_000).single().deleted)
     }
 
     @Test

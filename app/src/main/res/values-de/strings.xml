@@ -3,6 +3,10 @@
 <resources>
     <string name="app_name">Leklaro Recorder</string>
     <string name="tile_label">Bildschirm aufnehmen</string>
+    <string name="notification_channel_name">Aufnahme</string>
+    <string name="notification_channel_desc">Wird während einer laufenden Aufnahme mit den Aktionen Pause und Stopp angezeigt.</string>
+    <string name="touch_indicator_label">Leklaro Touch-Anzeige</string>
+    <string name="touch_indicator_description">Zeichnet eine Welle an der Stelle, auf die du tippst, nur während Leklaro Recorder aufnimmt, damit Zuschauer deinen Berührungen folgen können. Android erfordert Zugriff auf den Fensterinhalt, um zu melden, wo ein Tipp gelandet ist; dieser Dienst verwendet nur die Position des angetippten Elements, um die Welle zu zeichnen. Er liest niemals Text oder das, was du eingibst, und tut nichts, wenn du nicht aufnimmst. Während der Aufnahme speichert er Zeit und Position jedes Tipps im app-privaten Speicher, damit der Editor automatisch auf deine Tipps zoomen kann; diese Daten verlassen das Gerät nie.</string>
     <string name="shortcut_record">Aufnehmen</string>
     <string name="shortcut_record_long">Aufnahme starten (Zustimmungsdialog öffnet sich)</string>
     <string name="shortcut_library">Bibliothek</string>

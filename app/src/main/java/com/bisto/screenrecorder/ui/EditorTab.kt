@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -50,6 +51,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -100,7 +102,11 @@ import com.bisto.screenrecorder.editor.VideoEditor
 import com.bisto.screenrecorder.editor.VideoEditorPro
 import com.bisto.screenrecorder.library.RecordingsRepository
 import com.bisto.screenrecorder.library.RecordingItem
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -120,6 +126,17 @@ fun EditorTab(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    // Accent/semantic colours that stay readable on light surfaces
+    // (the raw Leklaro cyan/amber/green are tuned for navy panels).
+    // Card/surface colours come from MaterialTheme.colorScheme below.
+    val isDarkTheme = LocalUiPrefs.current.theme.isDark
+    val editorAccent =
+        if (isDarkTheme) LeklaroColors.Cyan else LeklaroColors.DeepBlue
+    val editorWarning =
+        if (isDarkTheme) LeklaroColors.Warning else Color(0xFFB45309)
+    val editorSuccess =
+        if (isDarkTheme) LeklaroColors.Success else Color(0xFF047857)
+    val editorError = MaterialTheme.colorScheme.error
 
     var videoView by remember { mutableStateOf<VideoView?>(null) }
     var isPlaying by remember { mutableStateOf(false) }
@@ -143,6 +160,9 @@ fun EditorTab(
     var mergeCandidates by remember(item.uri) { mutableStateOf<List<RecordingItem>>(emptyList()) }
     // V4 smart: transcript, chapters/tags/energy, crop choice, cancel flag.
     var segments by remember(item.uri) { mutableStateOf<List<TranscriptSegment>>(emptyList()) }
+    // Transcript (+ smart meta) finished loading; caption burn-in
+    // export must wait for this or it exports without captions.
+    var segmentsLoaded by remember(item.uri) { mutableStateOf(false) }
     var smartMeta by remember(item.uri) { mutableStateOf(SmartMeta(emptyList(), emptyList(), emptyList())) }
     var cropAspect by remember(item.uri) { mutableStateOf(CropAspect.VERTICAL_9_16) }
     var cropMaxEdge by remember(item.uri) { mutableStateOf(0) }
@@ -190,7 +210,19 @@ fun EditorTab(
         mutableStateOf(setOf(ExportPreset.WHATSAPP, ExportPreset.SHORTS))
     }
 
+    // Draft save/clear intents run through one mutex on a scope that
+    // outlives composition, so a clear can never be overtaken by an
+    // in-flight autosave and dispose can flush the latest edit.
+    val draftMutex = remember(item.uri) { Mutex() }
+    val draftScope = remember(item.uri) {
+        CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    }
+
     fun applyEdit(next: EditSession) {
+        // Never edit on top of the empty starting session before the
+        // saved draft has loaded — the load would overwrite the edit
+        // (or the autosave would wipe the draft).
+        if (!draftLoaded) return
         session = undoStack.push(next)
     }
 
@@ -223,23 +255,12 @@ fun EditorTab(
         statusIsError = false
     }
 
-    // Probe duration if MediaStore did not provide one, and load bookmarks.
+    // Load the edit draft FIRST (edit/export controls stay gated on
+    // draftLoaded until then), then the transcript, then the rest.
     LaunchedEffect(item.uri) {
         prepared = false
         isPlaying = false
         positionMs = 0
-        bookmarks = withContext(Dispatchers.IO) {
-            BookmarkStore.list(context, item.name)
-        }
-        segments = withContext(Dispatchers.IO) {
-            SmartStore.loadTranscript(context, item.name)
-        }
-        smartMeta = withContext(Dispatchers.IO) {
-            SmartStore.loadMeta(context, item.name)
-        }
-        tapEvents = withContext(Dispatchers.IO) {
-            TapEventStore.loadForRecording(context, item.name, item.dateAddedSec)
-        }
         val draft = withContext(Dispatchers.IO) {
             DraftStore.load(context, item.name)
         }
@@ -249,6 +270,19 @@ fun EditorTab(
             statusIsError = false
         }
         draftLoaded = true
+        segments = withContext(Dispatchers.IO) {
+            SmartStore.loadTranscript(context, item.name)
+        }
+        smartMeta = withContext(Dispatchers.IO) {
+            SmartStore.loadMeta(context, item.name)
+        }
+        segmentsLoaded = true
+        bookmarks = withContext(Dispatchers.IO) {
+            BookmarkStore.list(context, item.name)
+        }
+        tapEvents = withContext(Dispatchers.IO) {
+            TapEventStore.loadForRecording(context, item.name, item.dateAddedSec)
+        }
         mergeCandidates = withContext(Dispatchers.IO) {
             try {
                 RecordingsRepository(context).listRecordings()
@@ -305,11 +339,36 @@ fun EditorTab(
     LaunchedEffect(session, draftLoaded) {
         if (!draftLoaded) return@LaunchedEffect
         delay(800)
-        withContext(Dispatchers.IO) {
-            if (session == EditSession()) {
-                DraftStore.clear(context, item.name)
-            } else {
-                DraftStore.save(context, item.name, session)
+        val toSave = session
+        draftMutex.withLock {
+            withContext(Dispatchers.IO) {
+                if (toSave == EditSession()) {
+                    DraftStore.clear(context, item.name)
+                } else {
+                    DraftStore.save(context, item.name, toSave)
+                }
+            }
+        }
+    }
+
+    // Flush the latest edit on dispose (leaving inside the 800 ms
+    // debounce used to lose it). draftScope outlives composition;
+    // the mutex keeps the flush ordered against autosave/clear.
+    val latestSession by rememberUpdatedState(session)
+    val latestDraftLoaded by rememberUpdatedState(draftLoaded)
+    DisposableEffect(item.uri) {
+        onDispose {
+            if (latestDraftLoaded) {
+                val toSave = latestSession
+                draftScope.launch {
+                    draftMutex.withLock {
+                        if (toSave == EditSession()) {
+                            DraftStore.clear(context, item.name)
+                        } else {
+                            DraftStore.save(context, item.name, toSave)
+                        }
+                    }
+                }
             }
         }
     }
@@ -369,6 +428,11 @@ fun EditorTab(
         action: (onProgress: (Float) -> Unit) -> Result<*>,
     ) {
         if (busy) return
+        if (!draftLoaded) {
+            status = "Loading edit draft — try again in a moment."
+            statusIsError = false
+            return
+        }
         exportCancelled = false
         busy = true
         progress = 0f
@@ -409,6 +473,12 @@ fun EditorTab(
                 maxLines = 1,
                 modifier = Modifier.weight(1f),
             )
+        }
+
+        if (!draftLoaded) {
+            Text("Loading edit draft…",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 13.sp)
         }
 
         val aspect = if (item.width > 0 && item.height > 0) {
@@ -491,7 +561,7 @@ fun EditorTab(
             ) { Text(if (isPlaying) "Pause" else "Play") }
             Text(
                 "${Format.duration(positionMs)} / ${Format.duration(durationMs)}",
-                color = LeklaroColors.Muted,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             OutlinedButton(
                 enabled = prepared,
@@ -521,14 +591,14 @@ fun EditorTab(
                             contentDescription = null,
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.size(width = 96.dp, height = 54.dp)
-                                .border(1.dp, LeklaroColors.Cyan),
+                                .border(1.dp, editorAccent),
                         )
                     }
                 }
                 Text(
                     Format.duration(positionMs),
                     fontWeight = FontWeight.Bold,
-                    color = LeklaroColors.Cyan,
+                    color = editorAccent,
                 )
             }
         }
@@ -559,7 +629,9 @@ fun EditorTab(
 
         // ---- 1.5.0 timeline: thumbnails, waveform, split/ripple, undo ----
         Card(
-            colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.surface,
+                contentColor = MaterialTheme.colorScheme.onSurface),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(Modifier.padding(16.dp),
@@ -568,17 +640,17 @@ fun EditorTab(
                     Text("Timeline", fontWeight = FontWeight.Bold,
                         fontSize = 16.sp, modifier = Modifier.weight(1f))
                     OutlinedButton(
-                        enabled = undoStack.canUndo,
+                        enabled = draftLoaded && undoStack.canUndo,
                         onClick = { session = undoStack.undo() },
                     ) { Text("↩ Undo") }
                     OutlinedButton(
-                        enabled = undoStack.canRedo,
+                        enabled = draftLoaded && undoStack.canRedo,
                         onClick = { session = undoStack.redo() },
                     ) { Text("↪ Redo") }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
-                        enabled = durationMs > 0,
+                        enabled = draftLoaded && durationMs > 0,
                         onClick = {
                             val next = EditOps.addSplit(
                                 session, positionMs, durationMs)
@@ -596,7 +668,7 @@ fun EditorTab(
                         modifier = Modifier.weight(1f),
                     ) { Text("✂ Split at playhead") }
                     OutlinedButton(
-                        enabled = durationMs > 0,
+                        enabled = draftLoaded && durationMs > 0,
                         onClick = {
                             val next = EditOps.rippleDeleteSegmentAt(
                                 session, positionMs, durationMs)
@@ -619,7 +691,7 @@ fun EditorTab(
                     Text(
                         if (durationMs > 0) "Extracting timeline thumbnails…"
                         else "Timeline appears once the duration is known.",
-                        color = LeklaroColors.Muted, fontSize = 13.sp)
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
                 } else {
                     val nearestThumb = thumbs.minByOrNull {
                         kotlin.math.abs(it.timeMs - positionMs)
@@ -631,13 +703,13 @@ fun EditorTab(
                             ) {
                                 Box(
                                     Modifier.size(width = 64.dp, height = 40.dp)
-                                        .background(LeklaroColors.Panel2)
+                                        .background(MaterialTheme.colorScheme.surfaceVariant)
                                         .border(
                                             if (thumb == nearestThumb) 2.dp
                                             else 1.dp,
                                             if (thumb == nearestThumb)
-                                                LeklaroColors.Cyan
-                                            else LeklaroColors.Border)
+                                                editorAccent
+                                            else MaterialTheme.colorScheme.outline)
                                         .clickable { seekTo(thumb.timeMs) },
                                     contentAlignment = Alignment.Center,
                                 ) {
@@ -650,22 +722,24 @@ fun EditorTab(
                                             modifier = Modifier.fillMaxSize(),
                                         )
                                     } else {
-                                        Text("…", color = LeklaroColors.Muted)
+                                        Text("…", color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
                                 }
                                 Text(Format.duration(thumb.timeMs),
-                                    color = LeklaroColors.Muted, fontSize = 10.sp)
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 10.sp)
                             }
                         }
                     }
                 }
 
                 val peaks = waveform
+                val playheadColor = MaterialTheme.colorScheme.onSurface
+                val waveformIdleColor =
+                    MaterialTheme.colorScheme.onSurfaceVariant
                 if (peaks != null && durationMs > 0) {
-                    val segmentsNow = session.segments(durationMs)
                     Canvas(
                         Modifier.fillMaxWidth().height(56.dp)
-                            .background(LeklaroColors.Panel2)
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
                             .pointerInput(durationMs) {
                                 detectTapGestures { offset ->
                                     val fraction = (offset.x / size.width)
@@ -690,15 +764,15 @@ fun EditorTab(
                                 .coerceAtLeast(2f)
                             val centreMs = (index + 0.5f) / peaks.size *
                                 durationMs
-                            val deleted = segmentsNow.any {
-                                it.deleted && centreMs >= it.startMs &&
+                            val deleted = session.deletedRanges.any {
+                                centreMs >= it.startMs &&
                                     centreMs < it.endMs
                             }
                             drawRect(
                                 color = when {
-                                    deleted -> LeklaroColors.RecordRed
-                                    centreMs <= positionMs -> LeklaroColors.Cyan
-                                    else -> LeklaroColors.Muted
+                                    deleted -> editorError
+                                    centreMs <= positionMs -> editorAccent
+                                    else -> waveformIdleColor
                                 },
                                 topLeft = Offset(
                                     index * barWidth,
@@ -711,7 +785,7 @@ fun EditorTab(
                         for (split in session.splitPointsMs) {
                             val x = split.toFloat() / durationMs * size.width
                             drawLine(
-                                color = LeklaroColors.Warning,
+                                color = editorWarning,
                                 start = Offset(x, 0f),
                                 end = Offset(x, size.height),
                                 strokeWidth = 2f,
@@ -720,7 +794,7 @@ fun EditorTab(
                         val playheadX = positionMs.toFloat() / durationMs *
                             size.width
                         drawLine(
-                            color = Color.White,
+                            color = playheadColor,
                             start = Offset(playheadX, 0f),
                             end = Offset(playheadX, size.height),
                             strokeWidth = 2f,
@@ -728,12 +802,12 @@ fun EditorTab(
                     }
                     Text("Tap or drag the waveform to seek. Red = " +
                         "ripple-deleted, yellow = split points.",
-                        color = LeklaroColors.Muted, fontSize = 12.sp)
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
                 } else {
                     Text(
                         if (waveformLoaded) "No audio waveform for this recording."
                         else "Decoding audio waveform…",
-                        color = LeklaroColors.Muted, fontSize = 13.sp)
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
                 }
 
                 if (durationMs > 0) {
@@ -750,24 +824,38 @@ fun EditorTab(
                                     "${index + 1}. " +
                                         "${Format.duration(segment.startMs)}–" +
                                         "${Format.duration(segment.endMs)}" +
-                                        if (segment.deleted) "  (deleted)" else "",
+                                        when {
+                                            segment.deleted -> "  (deleted)"
+                                            segment.partiallyDeleted ->
+                                                "  (partly deleted)"
+                                            else -> ""
+                                        },
                                     color = if (segment.deleted)
-                                        LeklaroColors.RecordRed
-                                    else LeklaroColors.Cyan,
+                                        editorError
+                                    else editorAccent,
                                 )
                             }
-                            if (segment.deleted) {
-                                TextButton(onClick = {
-                                    applyEdit(EditOps.restoreSegmentAt(
-                                        session, segment.startMs, durationMs))
-                                }) { Text("Restore") }
-                            } else if (segmentsNow.size > 1) {
-                                TextButton(onClick = {
-                                    applyEdit(EditOps.rippleDeleteSegmentAt(
-                                        session, segment.startMs, durationMs))
-                                }) {
-                                    Text("Delete",
-                                        color = LeklaroColors.RecordRed)
+                            if (segment.deleted || segment.partiallyDeleted) {
+                                TextButton(
+                                    enabled = draftLoaded,
+                                    onClick = {
+                                        applyEdit(EditOps.restoreSegmentAt(
+                                            session, segment.startMs,
+                                            durationMs))
+                                    },
+                                ) { Text("Restore") }
+                            }
+                            if (!segment.deleted && segmentsNow.size > 1) {
+                                TextButton(
+                                    enabled = draftLoaded,
+                                    onClick = {
+                                        applyEdit(
+                                            EditOps.rippleDeleteSegmentAt(
+                                                session, segment.startMs,
+                                                durationMs))
+                                    },
+                                ) {
+                                    Text("Delete", color = editorError)
                                 }
                             }
                         }
@@ -775,33 +863,47 @@ fun EditorTab(
                     for (split in session.splitPointsMs) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text("✂ ${Format.duration(split)}",
-                                color = LeklaroColors.Warning,
+                                color = editorWarning,
                                 fontSize = 13.sp,
                                 modifier = Modifier.weight(1f))
-                            TextButton(onClick = {
-                                applyEdit(EditOps.removeSplit(session, split))
-                            }) { Text("Remove split") }
+                            TextButton(
+                                enabled = draftLoaded,
+                                onClick = {
+                                    applyEdit(EditOps.removeSplit(
+                                        session, split))
+                                },
+                            ) { Text("Remove split") }
                         }
                     }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Edit draft autosaves for this recording.",
-                        color = LeklaroColors.Muted, fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp,
                         modifier = Modifier.weight(1f))
-                    TextButton(onClick = {
-                        session = undoStack.reset(EditSession())
-                        scope.launch(Dispatchers.IO) {
-                            DraftStore.clear(context, item.name)
-                        }
-                        status = "Draft and edits cleared."
-                        statusIsError = false
-                    }) { Text("Clear draft & edits") }
+                    TextButton(
+                        enabled = draftLoaded,
+                        onClick = {
+                            session = undoStack.reset(EditSession())
+                            // Same mutex as autosave: an in-flight save
+                            // of the old session finishes first, then
+                            // this clear wins (no resurrection).
+                            draftScope.launch {
+                                draftMutex.withLock {
+                                    DraftStore.clear(context, item.name)
+                                }
+                            }
+                            status = "Draft and edits cleared."
+                            statusIsError = false
+                        },
+                    ) { Text("Clear draft & edits") }
                 }
             }
         }
 
         Card(
-            colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.surface,
+                contentColor = MaterialTheme.colorScheme.onSurface),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(Modifier.padding(16.dp),
@@ -813,9 +915,10 @@ fun EditorTab(
                     Text(
                         "${Format.duration(startMs)} → ${Format.duration(endMs)}" +
                             "  (${Format.duration(endMs - startMs)})",
-                        color = LeklaroColors.Muted, fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp,
                     )
                     RangeSlider(
+                        enabled = draftLoaded,
                         value = trimRange,
                         onValueChange = { trimRange = it },
                         onValueChangeFinished = {
@@ -832,17 +935,17 @@ fun EditorTab(
                         "Lossless copy: the clip starts at the keyframe at or " +
                             "just before the start point, so it may begin a " +
                             "second or so earlier. The original is kept.",
-                        color = LeklaroColors.Muted, fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp,
                     )
                 } else {
                     Text(
                         "Duration unknown, so trimming is unavailable for this file.",
-                        color = LeklaroColors.Muted,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
 
                 Button(
-                    enabled = !busy && durationMs > 0,
+                    enabled = draftLoaded && !busy && durationMs > 0,
                     onClick = {
                         val range = VideoEditor.TrimRange(
                             startMs = (trimRange.start * 1000).toLong(),
@@ -861,7 +964,7 @@ fun EditorTab(
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
-                        enabled = !busy,
+                        enabled = draftLoaded && !busy,
                         onClick = {
                             val atMs = positionMs
                             runExport(
@@ -875,7 +978,7 @@ fun EditorTab(
                         modifier = Modifier.weight(1f),
                     ) { Text("Extract frame here") }
                     OutlinedButton(
-                        enabled = !busy,
+                        enabled = draftLoaded && !busy,
                         onClick = {
                             runExport(
                                 workingMessage = "Exporting rotated copy…",
@@ -905,8 +1008,8 @@ fun EditorTab(
                 status?.let { message ->
                     Text(
                         message,
-                        color = if (statusIsError) LeklaroColors.RecordRed
-                                else LeklaroColors.Success,
+                        color = if (statusIsError) editorError
+                                else editorSuccess,
                         fontSize = 13.sp,
                     )
                 }
@@ -916,14 +1019,16 @@ fun EditorTab(
 
         // ---- V3 editor pro: split / speed / GIF / merge ----
         Card(
-            colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.surface,
+                contentColor = MaterialTheme.colorScheme.onSurface),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(Modifier.padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Editor pro", fontWeight = FontWeight.Bold, fontSize = 16.sp)
                 OutlinedButton(
-                    enabled = !busy && durationMs > 0,
+                    enabled = draftLoaded && !busy && durationMs > 0,
                     onClick = {
                         val atMs = positionMs
                         runExport(
@@ -936,11 +1041,11 @@ fun EditorTab(
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text("✂ Split into two at ${Format.duration(positionMs)}") }
                 Text("Speed copy (lossless timestamp scaling; audio pitch shifts):",
-                    color = LeklaroColors.Muted, fontSize = 13.sp)
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     for (speed in listOf(0.5f, 1.5f, 2.0f)) {
                         OutlinedButton(
-                            enabled = !busy,
+                            enabled = draftLoaded && !busy,
                             onClick = {
                                 runExport(
                                     workingMessage = "Exporting ${speed}× copy…",
@@ -954,7 +1059,7 @@ fun EditorTab(
                     }
                 }
                 OutlinedButton(
-                    enabled = !busy && durationMs > 0,
+                    enabled = draftLoaded && !busy && durationMs > 0,
                     onClick = {
                         val startMs = (trimRange.start * 1000).toLong()
                         val lenMs = ((trimRange.endInclusive - trimRange.start) * 1000)
@@ -969,10 +1074,10 @@ fun EditorTab(
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text("🎞 Export GIF of trim range (max 30s)") }
                 Text("Merge with another recording (same resolution/audio settings):",
-                    color = LeklaroColors.Muted, fontSize = 13.sp)
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
                 if (mergeCandidates.isEmpty()) {
                     Text("No other recordings to merge with.",
-                        color = LeklaroColors.Muted, fontSize = 13.sp)
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
                 } else {
                     for (candidate in mergeCandidates.take(6)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -984,14 +1089,14 @@ fun EditorTab(
                                     (if (mergeWith?.uri == candidate.uri) "● " else "○ ") +
                                         candidate.name,
                                     color = if (mergeWith?.uri == candidate.uri)
-                                        LeklaroColors.Cyan else LeklaroColors.Muted,
+                                        editorAccent else MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
                                 )
                             }
                         }
                     }
                     Button(
-                        enabled = !busy && mergeWith != null,
+                        enabled = draftLoaded && !busy && mergeWith != null,
                         onClick = {
                             val other = mergeWith ?: return@Button
                             runExport(
@@ -1010,7 +1115,9 @@ fun EditorTab(
 
         // ---- V4 smart: chapters, transcript, tags, crop, silence trim ----
         Card(
-            colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.surface,
+                contentColor = MaterialTheme.colorScheme.onSurface),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(Modifier.padding(16.dp),
@@ -1026,7 +1133,7 @@ fun EditorTab(
                 if (chapters.isEmpty()) {
                     Text("No chapters yet — record with captions / smart " +
                         "analysis on, or a longer recording with pauses.",
-                        color = LeklaroColors.Muted, fontSize = 13.sp)
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
                 } else {
                     for (chapter in chapters) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1036,7 +1143,7 @@ fun EditorTab(
                             ) {
                                 Text("${Format.duration(chapter.atMs)}  " +
                                     (if (chapter.kind == "highlight") "🔥 " else "📑 ") +
-                                    chapter.title, color = LeklaroColors.Cyan)
+                                    chapter.title, color = editorAccent)
                             }
                             TextButton(onClick = {
                                 scope.launch {
@@ -1056,7 +1163,7 @@ fun EditorTab(
                 if (segments.isEmpty()) {
                     Text("No transcript. Enable Settings → Smart features → " +
                         "Live captions and record with microphone audio.",
-                        color = LeklaroColors.Muted, fontSize = 13.sp)
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
                 } else {
                     for (segment in segments.take(200)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1065,7 +1172,7 @@ fun EditorTab(
                                 modifier = Modifier.weight(1f),
                             ) {
                                 Text("${Format.duration(segment.startMs)}  " +
-                                    segment.text, color = LeklaroColors.Cyan)
+                                    segment.text, color = editorAccent)
                             }
                             TextButton(onClick = { editingSegment = segment }) {
                                 Text("✎")
@@ -1074,7 +1181,7 @@ fun EditorTab(
                     }
                     if (segments.size > 200) {
                         Text("… ${segments.size - 200} more segments",
-                            color = LeklaroColors.Muted, fontSize = 12.sp)
+                            color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
@@ -1181,7 +1288,7 @@ fun EditorTab(
                     }
                 }
                 Button(
-                    enabled = !busy,
+                    enabled = draftLoaded && !busy,
                     onClick = {
                         val aspect = cropAspect
                         val edge = cropMaxEdge
@@ -1201,7 +1308,8 @@ fun EditorTab(
                 ) { Text("Export cropped/resized copy") }
 
                 OutlinedButton(
-                    enabled = !busy && durationMs > 0 &&
+                    enabled = draftLoaded && segmentsLoaded && !busy &&
+                        durationMs > 0 &&
                         (segments.isNotEmpty() || smartMeta.energy.isNotEmpty()),
                     onClick = {
                         val remove = ChapterHeuristic.silenceRanges(
@@ -1230,7 +1338,9 @@ fun EditorTab(
 
         // ---- Auto-zoom on taps ----
         Card(
-            colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.surface,
+                contentColor = MaterialTheme.colorScheme.onSurface),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(Modifier.padding(16.dp),
@@ -1243,7 +1353,7 @@ fun EditorTab(
                         "Nearby taps pan instead of zooming out and in. " +
                         "The preview above does not show the zoom; the " +
                         "original is kept.",
-                    color = LeklaroColors.Muted, fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp,
                 )
 
                 if (tapEvents.isEmpty() && manualKeyframes.isEmpty()) {
@@ -1253,14 +1363,14 @@ fun EditorTab(
                             "→ touch indicator, plus the accessibility " +
                             "service) so taps are captured — or add " +
                             "manual keyframes below.",
-                        color = LeklaroColors.Muted, fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp,
                     )
                 } else {
                     Text(
                         "${tapEvents.size} tap marker(s), " +
                             "${manualKeyframes.size} manual keyframe(s). " +
                             "Tap one to seek.",
-                        color = LeklaroColors.Muted, fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp,
                     )
                     for (tap in tapEvents.take(50)) {
                         TextButton(onClick = { seekTo(tap.timeMs) }) {
@@ -1268,13 +1378,13 @@ fun EditorTab(
                                 "👆 ${Format.duration(tap.timeMs)}  " +
                                     "x ${(tap.xNorm * 100).toInt()}% · " +
                                     "y ${(tap.yNorm * 100).toInt()}%",
-                                color = LeklaroColors.Cyan,
+                                color = editorAccent,
                             )
                         }
                     }
                     if (tapEvents.size > 50) {
                         Text("… ${tapEvents.size - 50} more tap markers",
-                            color = LeklaroColors.Muted, fontSize = 12.sp)
+                            color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
                     }
                 }
 
@@ -1322,7 +1432,7 @@ fun EditorTab(
                     }
                 }
                 Text("X ${(manualX * 100).toInt()}%",
-                    color = LeklaroColors.Muted, fontSize = 13.sp)
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
                 Slider(
                     value = manualX,
                     onValueChange = { manualX = it },
@@ -1330,7 +1440,7 @@ fun EditorTab(
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Text("Y ${(manualY * 100).toInt()}%",
-                    color = LeklaroColors.Muted, fontSize = 13.sp)
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
                 Slider(
                     value = manualY,
                     onValueChange = { manualY = it },
@@ -1338,7 +1448,7 @@ fun EditorTab(
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedButton(
-                    enabled = !busy,
+                    enabled = draftLoaded && !busy,
                     onClick = {
                         val keyframe = ZoomKeyframe(
                             timeMs = positionMs,
@@ -1369,14 +1479,14 @@ fun EditorTab(
                                     "x ${(keyframe.centerX * 100).toInt()}% · " +
                                     "y ${(keyframe.centerY * 100).toInt()}% · " +
                                     "${keyframe.zoom}×",
-                                color = LeklaroColors.Cyan,
+                                color = editorAccent,
                             )
                         }
                         TextButton(onClick = {
                             manualKeyframes =
                                 manualKeyframes.filter { it !== keyframe }
                         }) {
-                            Text("✕", color = LeklaroColors.RecordRed)
+                            Text("✕", color = editorError)
                         }
                     }
                 }
@@ -1391,14 +1501,14 @@ fun EditorTab(
                         Text(
                             "Manual keyframes are kept for this editing " +
                                 "session only.",
-                            color = LeklaroColors.Muted, fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp,
                             modifier = Modifier.weight(1f),
                         )
                     }
                 }
 
                 Button(
-                    enabled = !busy &&
+                    enabled = draftLoaded && !busy &&
                         (tapEvents.isNotEmpty() || manualKeyframes.isNotEmpty()),
                     onClick = {
                         val plan = AutoZoom.plan(
@@ -1442,7 +1552,9 @@ fun EditorTab(
 
         // ---- 1.5.0 effects: filter, caption burn-in, text, music ----
         Card(
-            colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.surface,
+                contentColor = MaterialTheme.colorScheme.onSurface),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(Modifier.padding(16.dp),
@@ -1453,6 +1565,7 @@ fun EditorTab(
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     for (filter in FilterPreset.entries) {
                         FilterChip(
+                            enabled = draftLoaded,
                             selected = session.filter == filter,
                             onClick = {
                                 applyEdit(EditOps.setFilter(session, filter))
@@ -1465,6 +1578,7 @@ fun EditorTab(
                 Text("Caption burn-in", fontWeight = FontWeight.SemiBold)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(
+                        enabled = draftLoaded,
                         selected = session.caption.enabled,
                         onClick = {
                             applyEdit(EditOps.setCaption(session,
@@ -1474,6 +1588,7 @@ fun EditorTab(
                         label = { Text("Burn captions into export") },
                     )
                     FilterChip(
+                        enabled = draftLoaded,
                         selected = !session.caption.atBottom,
                         onClick = {
                             applyEdit(EditOps.setCaption(session,
@@ -1484,14 +1599,19 @@ fun EditorTab(
                             if (session.caption.atBottom) "Bottom" else "Top") },
                     )
                 }
-                if (session.caption.enabled && segments.isEmpty()) {
+                if (session.caption.enabled && !segmentsLoaded) {
+                    Text("Loading transcript…",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 13.sp)
+                } else if (session.caption.enabled && segments.isEmpty()) {
                     Text("No transcript for this recording yet, so there " +
                         "are no captions to burn in.",
-                        color = LeklaroColors.Warning, fontSize = 13.sp)
+                        color = editorWarning, fontSize = 13.sp)
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     for (size in CaptionSize.entries) {
                         FilterChip(
+                            enabled = draftLoaded,
                             selected = session.caption.size == size,
                             onClick = {
                                 applyEdit(EditOps.setCaption(session,
@@ -1504,6 +1624,7 @@ fun EditorTab(
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     for ((label, argb) in CaptionStyle.TEXT_COLORS) {
                         FilterChip(
+                            enabled = draftLoaded,
                             selected = session.caption.textColorArgb == argb,
                             onClick = {
                                 applyEdit(EditOps.setCaption(session,
@@ -1516,6 +1637,7 @@ fun EditorTab(
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     for ((label, argb) in CaptionStyle.BACKGROUND_COLORS) {
                         FilterChip(
+                            enabled = draftLoaded,
                             selected = session.caption.backgroundArgb == argb,
                             onClick = {
                                 applyEdit(EditOps.setCaption(session,
@@ -1528,6 +1650,7 @@ fun EditorTab(
 
                 Text("Text overlay", fontWeight = FontWeight.SemiBold)
                 OutlinedTextField(
+                    enabled = draftLoaded,
                     value = overlayText,
                     onValueChange = { overlayText = it },
                     label = { Text("Overlay text") },
@@ -1537,6 +1660,7 @@ fun EditorTab(
                     for ((label, y) in listOf(
                         "Top" to 0.15f, "Centre" to 0.5f, "Bottom" to 0.85f)) {
                         FilterChip(
+                            enabled = draftLoaded,
                             selected = overlayY == y,
                             onClick = { overlayY = y },
                             label = { Text(label) },
@@ -1545,6 +1669,7 @@ fun EditorTab(
                     for ((label, dur) in listOf(
                         "3s" to 3_000L, "5s" to 5_000L, "To end" to 0L)) {
                         FilterChip(
+                            enabled = draftLoaded,
                             selected = overlayDurationMs == dur,
                             onClick = { overlayDurationMs = dur },
                             label = { Text(label) },
@@ -1552,7 +1677,7 @@ fun EditorTab(
                     }
                 }
                 Button(
-                    enabled = overlayText.isNotBlank(),
+                    enabled = draftLoaded && overlayText.isNotBlank(),
                     onClick = {
                         val startMs = positionMs
                         val endMs = if (overlayDurationMs <= 0) 0L
@@ -1593,18 +1718,25 @@ fun EditorTab(
                             Text(
                                 "T ${Format.duration(overlay.startMs)}  " +
                                     overlay.text,
-                                color = LeklaroColors.Cyan, maxLines = 1)
+                                color = editorAccent, maxLines = 1)
                         }
-                        TextButton(onClick = {
+                        TextButton(
+                            enabled = draftLoaded,
+                            onClick = {
                             editingOverlayId = overlay.id
                             overlayText = overlay.text
                             overlayY = overlay.yNorm
                             seekTo(overlay.startMs)
-                        }) { Text("✎") }
-                        TextButton(onClick = {
-                            applyEdit(EditOps.removeText(session, overlay.id))
-                        }) {
-                            Text("✕", color = LeklaroColors.RecordRed)
+                            },
+                        ) { Text("✎") }
+                        TextButton(
+                            enabled = draftLoaded,
+                            onClick = {
+                                applyEdit(EditOps.removeText(
+                                    session, overlay.id))
+                            },
+                        ) {
+                            Text("✕", color = editorError)
                         }
                     }
                 }
@@ -1616,9 +1748,10 @@ fun EditorTab(
                             "sound on export. It plays from the start and " +
                             "is trimmed to the video length."
                     else "🎵 ${session.musicName}",
-                    color = LeklaroColors.Muted, fontSize = 13.sp)
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
+                        enabled = draftLoaded,
                         onClick = {
                             try {
                                 pickMusic.launch(arrayOf("audio/*"))
@@ -1635,6 +1768,7 @@ fun EditorTab(
                     }
                     if (session.musicUri != null) {
                         OutlinedButton(
+                            enabled = draftLoaded,
                             onClick = {
                                 applyEdit(EditOps.setMusic(session, null, ""))
                             },
@@ -1644,8 +1778,9 @@ fun EditorTab(
                 }
                 if (session.musicUri != null) {
                     Text("Music volume ${(musicVolLocal * 100).toInt()}%",
-                        color = LeklaroColors.Muted, fontSize = 13.sp)
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
                     Slider(
+                        enabled = draftLoaded,
                         value = musicVolLocal,
                         onValueChange = { musicVolLocal = it },
                         onValueChangeFinished = {
@@ -1656,8 +1791,9 @@ fun EditorTab(
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Text("Original volume ${(originalVolLocal * 100).toInt()}%",
-                        color = LeklaroColors.Muted, fontSize = 13.sp)
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
                     Slider(
+                        enabled = draftLoaded,
                         value = originalVolLocal,
                         onValueChange = { originalVolLocal = it },
                         onValueChangeFinished = {
@@ -1673,7 +1809,9 @@ fun EditorTab(
 
         // ---- 1.5.0 export presets + batch queue ----
         Card(
-            colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.surface,
+                contentColor = MaterialTheme.colorScheme.onSurface),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(Modifier.padding(16.dp),
@@ -1681,10 +1819,11 @@ fun EditorTab(
                 Text("Export", fontWeight = FontWeight.Bold, fontSize = 16.sp)
                 Text("One-tap preset (applies trim, ripple deletions, " +
                     "filter, captions, text and music):",
-                    color = LeklaroColors.Muted, fontSize = 13.sp)
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     for (preset in ExportPreset.entries) {
                         FilterChip(
+                            enabled = draftLoaded,
                             selected = session.preset == preset,
                             onClick = {
                                 applyEdit(EditOps.setPreset(session, preset))
@@ -1699,9 +1838,10 @@ fun EditorTab(
                         session.musicUri == null)
                         " — this export stays lossless."
                     else " — re-encoded copy, original kept.",
-                    color = LeklaroColors.Muted, fontSize = 12.sp)
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
                 Button(
-                    enabled = !busy && durationMs > 0,
+                    enabled = draftLoaded && !busy && durationMs > 0 &&
+                        (!session.caption.enabled || segmentsLoaded),
                     onClick = {
                         val preset = session.preset
                         val plan = ExportPresets.plan(preset, item.name, session)
@@ -1728,6 +1868,7 @@ fun EditorTab(
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     for (preset in ExportPreset.entries) {
                         FilterChip(
+                            enabled = draftLoaded,
                             selected = preset in batchSelection,
                             onClick = {
                                 batchSelection = if (preset in batchSelection)
@@ -1739,9 +1880,16 @@ fun EditorTab(
                     }
                 }
                 OutlinedButton(
-                    enabled = !busy && durationMs > 0 &&
-                        batchSelection.isNotEmpty(),
+                    enabled = draftLoaded && !busy && durationMs > 0 &&
+                        batchSelection.isNotEmpty() &&
+                        (!session.caption.enabled || segmentsLoaded),
                     onClick = {
+                        if (!draftLoaded ||
+                            (session.caption.enabled && !segmentsLoaded)) {
+                            status = "Still loading — try again in a moment."
+                            statusIsError = false
+                            return@OutlinedButton
+                        }
                         val queue = ExportPreset.entries
                             .filter { it in batchSelection }
                         val exportSession = session
@@ -1813,7 +1961,9 @@ fun EditorTab(
         }
 
         Card(
-            colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.surface,
+                contentColor = MaterialTheme.colorScheme.onSurface),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(Modifier.padding(16.dp),
@@ -1838,7 +1988,7 @@ fun EditorTab(
                     Text(
                         "No bookmarks yet. Add one at the current position, " +
                             "then tap it any time to jump back.",
-                        color = LeklaroColors.Muted, fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp,
                     )
                 } else {
                     for (bookmark in bookmarks) {
@@ -1849,7 +1999,7 @@ fun EditorTab(
                             ) {
                                 Text(
                                     "${Format.duration(bookmark.atMs)}  ${bookmark.label}",
-                                    color = LeklaroColors.Cyan,
+                                    color = editorAccent,
                                 )
                             }
                             TextButton(onClick = {
@@ -1860,7 +2010,7 @@ fun EditorTab(
                                     }
                                 }
                             }) {
-                                Text("✕", color = LeklaroColors.RecordRed)
+                                Text("✕", color = editorError)
                             }
                         }
                     }

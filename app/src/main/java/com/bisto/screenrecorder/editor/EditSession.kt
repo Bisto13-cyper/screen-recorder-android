@@ -116,6 +116,8 @@ data class EditSegment(
     val startMs: Long,
     val endMs: Long,
     val deleted: Boolean,
+    /** Some (not all) of the segment is ripple-deleted. */
+    val partiallyDeleted: Boolean = false,
 ) {
     val lengthMs: Long get() = endMs - startMs
     fun contains(ms: Long): Boolean = ms in startMs until endMs
@@ -153,9 +155,12 @@ data class EditSession(
 
     /**
      * Timeline segments inside the trim window, cut at every split point.
-     * A segment counts as ripple-deleted when its centre falls inside a
-     * deleted range (deleting a segment stores exactly its range, so this
-     * is exact for UI-made deletions and stable if the trim later moves).
+     * A segment counts as ripple-deleted only when deleted ranges cover
+     * it *entirely*. (Centre-based marking was wrong after removing a
+     * split next to a deleted segment: the merged segment could be
+     * marked deleted or kept wholesale depending on where its centre
+     * landed. A partially deleted merged segment now shows as kept,
+     * and [keepRanges] still cuts the deleted part out exactly.)
      */
     fun segments(durationMs: Long): List<EditSegment> {
         val window = trimWindow(durationMs)
@@ -164,27 +169,62 @@ data class EditSession(
             splitPointsMs.filter { it > window.first && it < window.last } +
             listOf(window.last)).distinct().sorted()
         return cuts.zipWithNext { start, end ->
-            val centre = (start + end) / 2
+            val fully = isFullyDeleted(start, end)
             EditSegment(
                 startMs = start,
                 endMs = end,
-                deleted = deletedRanges.any {
-                    centre >= it.startMs && centre < it.endMs
+                deleted = fully,
+                partiallyDeleted = !fully && deletedRanges.any {
+                    it.startMs < end && it.endMs > start
                 },
             )
         }.filter { it.lengthMs > 0 }
     }
 
+    /** True when [startMs, endMs) is covered by the deleted ranges. */
+    fun isFullyDeleted(startMs: Long, endMs: Long): Boolean {
+        if (endMs <= startMs) return false
+        var coveredTo = startMs
+        for (range in deletedRanges.sortedBy { it.startMs }) {
+            if (range.startMs > coveredTo) break
+            if (range.endMs > coveredTo) coveredTo = range.endMs
+            if (coveredTo >= endMs) return true
+        }
+        return coveredTo >= endMs
+    }
+
     /**
-     * Source ranges that survive into the export (trim minus ripple
-     * deletions), adjacent ranges merged. Empty when everything is
-     * deleted — callers must refuse to export then.
+     * Source ranges that survive into the export: the trim window with
+     * every deleted range subtracted directly (not via segment
+     * marking, so partial overlaps — e.g. after removing a split next
+     * to a ripple-deleted segment — cut exactly the deleted part).
+     * Adjacent ranges merged. Empty when everything is deleted —
+     * callers must refuse to export then.
      */
     fun keepRanges(durationMs: Long): List<LongRange> {
-        val kept = segments(durationMs).filter { !it.deleted }
-            .map { it.startMs..it.endMs }
+        val window = trimWindow(durationMs)
+        if (window.last <= window.first) return emptyList()
+        var kept = listOf(window.first..window.last)
+        for (deleted in deletedRanges) {
+            val cutStart = deleted.startMs.coerceIn(window.first, window.last)
+            val cutEnd = deleted.endMs.coerceIn(window.first, window.last)
+            if (cutEnd <= cutStart) continue
+            kept = kept.flatMap { range ->
+                when {
+                    cutEnd <= range.first || cutStart >= range.last ->
+                        listOf(range)
+                    else -> listOfNotNull(
+                        (range.first..cutStart)
+                            .takeIf { it.last > it.first },
+                        (cutEnd..range.last)
+                            .takeIf { it.last > it.first },
+                    )
+                }
+            }
+            if (kept.isEmpty()) break
+        }
         val merged = mutableListOf<LongRange>()
-        for (range in kept) {
+        for (range in kept.sortedBy { it.first }) {
             val previous = merged.lastOrNull()
             if (previous != null && range.first <= previous.last) {
                 merged[merged.lastIndex] =
@@ -270,22 +310,41 @@ object EditOps {
             ?: segments.lastOrNull()?.takeIf { atMs >= it.endMs }
             ?: return session
         if (target.deleted) return session
-        if (segments.count { !it.deleted } <= 1) return session
-        return session.copy(
+        // Refuse when deleting this segment would leave nothing kept
+        // (partial deletions from removed splits make a plain segment
+        // count unreliable).
+        val after = session.copy(
             deletedRanges = session.deletedRanges +
                 DeletedRange(target.startMs, target.endMs))
+        if (after.keepRanges(durationMs).isEmpty()) return session
+        return after
     }
 
-    /** Undo a ripple deletion for the segment under [atMs]. */
+    /**
+     * Undo ripple deletion over the segment under [atMs]: subtracts the
+     * segment's range from the deleted ranges (splitting a deleted
+     * range that extends beyond it), so restoring also works for a
+     * partially deleted merged segment after a split was removed.
+     */
     fun restoreSegmentAt(session: EditSession, atMs: Long,
                          durationMs: Long): EditSession {
-        val target = session.segments(durationMs)
-            .firstOrNull { it.contains(atMs) && it.deleted } ?: return session
-        val centre = (target.startMs + target.endMs) / 2
-        val remaining = session.deletedRanges.filterNot {
-            centre >= it.startMs && centre < it.endMs
+        val segments = session.segments(durationMs)
+        val target = segments.firstOrNull { it.contains(atMs) }
+            ?: segments.lastOrNull()?.takeIf { atMs >= it.endMs }
+            ?: return session
+        val remaining = session.deletedRanges.flatMap { range ->
+            when {
+                range.endMs <= target.startMs ||
+                    range.startMs >= target.endMs -> listOf(range)
+                else -> listOfNotNull(
+                    DeletedRange(range.startMs, target.startMs)
+                        .takeIf { it.endMs > it.startMs },
+                    DeletedRange(target.endMs, range.endMs)
+                        .takeIf { it.endMs > it.startMs },
+                )
+            }
         }
-        if (remaining.size == session.deletedRanges.size) return session
+        if (remaining == session.deletedRanges) return session
         return session.copy(deletedRanges = remaining)
     }
 

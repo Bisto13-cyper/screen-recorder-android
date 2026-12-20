@@ -17,6 +17,13 @@ Record gaming, tutorials, presentations — with microphone, internal
 
 ## Features (V1–V5 + 1.5.0 UI/customize, hidden bubble, pro editor)
 
+> **1.5.1** is a fix release: Arabic/German translations for the
+> notification channel and touch-indicator strings (the lint errors that
+> failed the 1.5.0 CI build), plus overlay clamping/RTL positioning,
+> editor light-theme surfaces, draft-load/autosave races, keep-range
+> maths after removing a split, QS-tile wake, and several smaller
+> robustness fixes. No new features.
+
 - **Modes:** Gaming (60 fps, internal audio, high quality), Tutorial
   (internal + mic, crisp), Presentation (mic, balanced), Silent.
   Every value stays individually adjustable.

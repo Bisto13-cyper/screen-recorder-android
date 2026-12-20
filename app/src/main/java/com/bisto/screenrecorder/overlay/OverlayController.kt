@@ -1,5 +1,6 @@
 package com.bisto.screenrecorder.overlay
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Color
 import android.graphics.PixelFormat
@@ -104,11 +105,18 @@ class OverlayController(
     private var sessionActive = false
     private var lastNotifiedState: BubbleVisibilityState? = null
 
-    /** Full pill currently on screen. */
-    val isShowing: Boolean get() = logic.state == BubbleVisibilityState.VISIBLE
+    /**
+     * Full pill actually attached to the WindowManager. Based on the
+     * real attachment, not the logic state: without the overlay
+     * permission the state can be VISIBLE while nothing is on screen,
+     * and callers (notification "Show controls") must know that.
+     */
+    val isShowing: Boolean get() = bubbleAttached && root != null
 
-    /** Any bubble window (pill or edge dot) currently attached. */
-    val isAttached: Boolean get() = logic.isViewAttached
+    /** Any bubble window (pill or edge dot) actually attached. */
+    val isAttached: Boolean
+        get() = (bubbleAttached && root != null) ||
+            (dotAttached && dotView != null)
 
     val visibilityState: BubbleVisibilityState get() = logic.state
 
@@ -176,8 +184,10 @@ class OverlayController(
         if (woke) {
             expanded = true
             // Wake hugging the configured edge, level with the dot.
+            // Measure with the panels shown: the collapsed pill width
+            // would leave the expanded controls hanging off-screen.
             val metrics = context.resources.displayMetrics
-            val approxWidth = root?.width?.takeIf { it > 0 }
+            val approxWidth = measureExpandedWidth()
                 ?: (200 * metrics.density).toInt()
             params?.x = when (config.edge) {
                 BubbleEdge.LEFT -> (8 * metrics.density).toInt()
@@ -263,6 +273,9 @@ class OverlayController(
 
     // ---------------- view construction ----------------
 
+    // Gravity.LEFT is deliberate (physical x maths, must not mirror
+    // in RTL) — see the params below.
+    @SuppressLint("RtlHardcoded")
     private fun buildViews() {
         val density = context.resources.displayMetrics.density
         fun dp(v: Int) = (v * density).toInt()
@@ -312,11 +325,11 @@ class OverlayController(
             visibility = View.GONE
             setPadding(0, dp(8), 0, 0)
         }
-        if (BubbleButton.PAUSE in config.buttons) {
+        if (BubbleButton.PAUSE in config.safeButtons) {
             pauseButton = controlButton("Pause") { onPauseResume() }
             expandedPanel?.addView(pauseButton)
         }
-        if (BubbleButton.STOP in config.buttons) {
+        if (BubbleButton.STOP in config.safeButtons) {
             expandedPanel?.addView(controlButton("■ Stop") { onStop() })
         }
         // Minimise always present: collapses in ALWAYS, goes to the dot in
@@ -335,12 +348,10 @@ class OverlayController(
             }
         })
 
-        // Creator tools row, filtered to the user's chosen buttons.
-        toolsPanel = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            visibility = View.GONE
-            setPadding(0, dp(4), 0, 0)
-        }
+        // Creator tools, filtered to the user's chosen buttons and
+        // wrapped two per row so the expanded bubble can never grow
+        // wider than the screen (a single row of four tool buttons
+        // pushed Stop off the right edge on narrow displays).
         fun toolButton(label: String, action: () -> Unit) = Button(context).apply {
             text = label
             textSize = 12f
@@ -350,17 +361,31 @@ class OverlayController(
                 scheduleIdleCheck()
             }
         }
-        if (BubbleButton.DRAW in config.buttons) {
-            toolsPanel?.addView(toolButton("✏ Draw") { onDraw() })
+        val tools = mutableListOf<Pair<String, () -> Unit>>()
+        if (BubbleButton.DRAW in config.safeButtons) {
+            tools += "✏ Draw" to { onDraw() }
         }
-        if (BubbleButton.SCREENSHOT in config.buttons) {
-            toolsPanel?.addView(toolButton("📷 Shot") { onScreenshot() })
+        if (BubbleButton.SCREENSHOT in config.safeButtons) {
+            tools += "📷 Shot" to { onScreenshot() }
         }
-        if (BubbleButton.BOOKMARK in config.buttons) {
-            toolsPanel?.addView(toolButton("🔖 Mark") { onBookmark() })
+        if (BubbleButton.BOOKMARK in config.safeButtons) {
+            tools += "🔖 Mark" to { onBookmark() }
         }
-        if (BubbleButton.FACECAM in config.buttons) {
-            toolsPanel?.addView(toolButton("🎥 Face") { onFacecam() })
+        if (BubbleButton.FACECAM in config.safeButtons) {
+            tools += "🎥 Face" to { onFacecam() }
+        }
+        toolsPanel = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(0, dp(4), 0, 0)
+            for (rowTools in tools.chunked(2)) {
+                addView(LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    for ((label, action) in rowTools) {
+                        addView(toolButton(label, action))
+                    }
+                })
+            }
         }
 
         root = LinearLayout(context).apply {
@@ -372,7 +397,9 @@ class OverlayController(
 
         val metrics = context.resources.displayMetrics
         params = overlayParams().apply {
-            gravity = Gravity.TOP or Gravity.START
+            // Physical LEFT, not START: x maths below is in physical pixels
+            // and must not mirror in RTL locales.
+            gravity = Gravity.TOP or Gravity.LEFT
             x = when (config.edge) {
                 BubbleEdge.LEFT -> dp(16)
                 BubbleEdge.RIGHT -> (metrics.widthPixels - dp(200)).coerceAtLeast(0)
@@ -396,7 +423,7 @@ class OverlayController(
         dotParams = overlayParams().apply {
             width = dotSizePx
             height = dotSizePx
-            gravity = Gravity.TOP or Gravity.START
+            gravity = Gravity.TOP or Gravity.LEFT // physical, see bubble params
         }
         attachDotTouch(dotView!!)
     }
@@ -457,8 +484,11 @@ class OverlayController(
         val metrics = context.resources.displayMetrics
         // Wake near the dot the user tapped / the configured edge.
         if (dotY >= 0) p.y = dotY
-        p.x = p.x.coerceIn(0, (metrics.widthPixels - view.width).coerceAtLeast(0))
-        p.y = BubbleConfig.clampY(p.y, metrics.heightPixels, view.height)
+        // view.width/height are stale (or 0) before layout and after an
+        // expand/collapse, so clamp against a fresh measure.
+        val (w, h) = measureRoot()
+        p.x = p.x.coerceIn(0, (metrics.widthPixels - w).coerceAtLeast(0))
+        p.y = BubbleConfig.clampY(p.y, metrics.heightPixels, h)
         try {
             if (bubbleAttached) {
                 // render() runs on every timer update; only relayout when
@@ -478,7 +508,11 @@ class OverlayController(
     }
 
     private fun detachBubble() {
-        val view = root ?: return
+        val view = root
+        if (view == null) {
+            bubbleAttached = false
+            return
+        }
         if (!bubbleAttached) return
         // Remember where the pill was so the dot/wake stay in place.
         params?.let { dotY = it.y }
@@ -512,7 +546,11 @@ class OverlayController(
     }
 
     private fun detachDot() {
-        val view = dotView ?: return
+        val view = dotView
+        if (view == null) {
+            dotAttached = false
+            return
+        }
         if (!dotAttached) return
         dotParams?.let { dotY = it.y }
         try { windowManager.removeView(view) } catch (_: Throwable) {}
@@ -525,6 +563,61 @@ class OverlayController(
         val hasTools = (toolsPanel?.childCount ?: 0) > 0
         toolsPanel?.visibility =
             if (showPanels && hasTools) View.VISIBLE else View.GONE
+        // Expanding grows the window; pull it back on screen (tap-expand
+        // and wake both land here) so Pause/Stop are never off-edge.
+        clampBubbleToScreen()
+    }
+
+    /** Fresh measured size of the bubble root, capped at the display. */
+    private fun measureRoot(): Pair<Int, Int> {
+        val view = root ?: return 0 to 0
+        val metrics = context.resources.displayMetrics
+        view.measure(
+            View.MeasureSpec.makeMeasureSpec(
+                metrics.widthPixels, View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(
+                metrics.heightPixels, View.MeasureSpec.AT_MOST),
+        )
+        return view.measuredWidth to view.measuredHeight
+    }
+
+    /**
+     * Width the bubble will have once expanded, measured with the
+     * panels temporarily shown (the bubble is detached while waking,
+     * so nothing flickers). Null when there is no root view.
+     */
+    private fun measureExpandedWidth(): Int? {
+        if (root == null) return null
+        expandedPanel?.visibility = View.VISIBLE
+        if ((toolsPanel?.childCount ?: 0) > 0) {
+            toolsPanel?.visibility = View.VISIBLE
+        }
+        val width = measureRoot().first
+        // Restore panel visibility for the pre-wake state; render()
+        // right after this applies the real expanded state.
+        expandedPanel?.visibility = View.GONE
+        toolsPanel?.visibility = View.GONE
+        return width.takeIf { it > 0 }
+    }
+
+    /** Re-clamp an attached bubble after it changed size. */
+    private fun clampBubbleToScreen() {
+        val view = root ?: return
+        val p = params ?: return
+        if (!bubbleAttached) return
+        val metrics = context.resources.displayMetrics
+        val (w, h) = measureRoot()
+        p.x = p.x.coerceIn(0, (metrics.widthPixels - w).coerceAtLeast(0))
+        p.y = BubbleConfig.clampY(p.y, metrics.heightPixels, h)
+        if (p.x != lastBubbleX || p.y != lastBubbleY) {
+            try {
+                windowManager.updateViewLayout(view, p)
+                lastBubbleX = p.x
+                lastBubbleY = p.y
+            } catch (_: Throwable) {
+                bubbleAttached = false
+            }
+        }
     }
 
     private fun notifyVisibilityChanged() {
@@ -558,11 +651,17 @@ class OverlayController(
                     if (abs(dx) > 12 || abs(dy) > 12) moved = true
                     if (moved) {
                         val metrics = context.resources.displayMetrics
+                        // measured* covers the just-expanded size
+                        // before the next layout pass lands.
+                        val rootW = maxOf(root?.width ?: 0,
+                            root?.measuredWidth ?: 0)
+                        val rootH = maxOf(root?.height ?: 0,
+                            root?.measuredHeight ?: 0)
                         p.x = (startX + dx).coerceIn(
-                            0, (metrics.widthPixels - (root?.width ?: 0))
+                            0, (metrics.widthPixels - rootW)
                                 .coerceAtLeast(0))
                         p.y = BubbleConfig.clampY(
-                            startY + dy, metrics.heightPixels, root?.height ?: 0)
+                            startY + dy, metrics.heightPixels, rootH)
                         dotY = p.y
                         root?.let {
                             if (bubbleAttached) {

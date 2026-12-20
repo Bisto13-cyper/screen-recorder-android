@@ -132,6 +132,13 @@ data class BubbleConfig(
     val safeOpacity: Float =
         if (opacity.isNaN()) DEFAULT_OPACITY else opacity.coerceIn(MIN_OPACITY, MAX_OPACITY)
 
+    /**
+     * Buttons actually rendered: at least one of Pause/Stop always
+     * present (Stop is restored when both were turned off, e.g. by a
+     * pre-1.5.1 pref), so a woken bubble can always end the recording.
+     */
+    val safeButtons: Set<BubbleButton> = withRequiredButtons(buttons)
+
     /** Edge-dot diameter: about half the bubble size, always tappable. */
     val edgeDotDp: Int = (safeSizeDp / 2).coerceIn(MIN_EDGE_DOT_DP, MAX_EDGE_DOT_DP)
 
@@ -175,16 +182,30 @@ data class BubbleConfig(
             shakeWakeEnabled = settings.bubbleShakeWake,
         )
 
+        /** [buttons] plus Stop when neither Pause nor Stop is present. */
+        fun withRequiredButtons(buttons: Set<BubbleButton>): Set<BubbleButton> =
+            if (BubbleButton.PAUSE in buttons || BubbleButton.STOP in buttons) {
+                buttons
+            } else {
+                buttons + BubbleButton.STOP
+            }
+
         /** Persisted form: comma-joined enum names; "" = no buttons. */
         fun encodeButtons(buttons: Set<BubbleButton>): String =
             BubbleButton.entries.filter { it in buttons }.joinToString(",") { it.name }
 
-        /** Inverse of [encodeButtons]; unknown names are dropped, null = all. */
+        /**
+         * Inverse of [encodeButtons]; unknown names are dropped,
+         * null = all. The Pause/Stop requirement is enforced here too
+         * ([withRequiredButtons]) so a stored set with neither (allowed
+         * before 1.5.1) still yields a usable bubble.
+         */
         fun parseButtons(raw: String?): Set<BubbleButton> {
             if (raw == null) return BubbleButton.entries.toSet()
-            if (raw.isBlank()) return emptySet()
+            if (raw.isBlank()) return withRequiredButtons(emptySet())
             val names = raw.split(',').map { it.trim() }.toSet()
-            return BubbleButton.entries.filter { it.name in names }.toSet()
+            return withRequiredButtons(
+                BubbleButton.entries.filter { it.name in names }.toSet())
         }
 
         /** [colorArgb] with its alpha replaced by [opacity] (0..1). */

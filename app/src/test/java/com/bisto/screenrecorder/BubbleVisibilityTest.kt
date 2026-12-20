@@ -338,13 +338,26 @@ class BubbleVisibilityTest {
         val subset = setOf(BubbleButton.PAUSE, BubbleButton.STOP)
         assertEquals("PAUSE,STOP", BubbleConfig.encodeButtons(subset))
         assertEquals(subset, BubbleConfig.parseButtons("PAUSE,STOP"))
-        assertEquals(emptySet<BubbleButton>(), BubbleConfig.parseButtons(""))
-        // Missing pref (pre-1.5.0) = all; junk names dropped.
-        assertEquals(BubbleButton.entries.toSet(), BubbleConfig.parseButtons(null))
+        // Neither Pause nor Stop stored (allowed pre-1.5.1): Stop is
+        // restored so a woken bubble can always end the recording.
+        assertEquals(setOf(BubbleButton.STOP), BubbleConfig.parseButtons(""))
         assertEquals(
-            setOf(BubbleButton.DRAW),
+            setOf(BubbleButton.DRAW, BubbleButton.STOP),
             BubbleConfig.parseButtons("DRAW,NOPE, draw"),
         )
+        // Pause alone is enough; missing pref (pre-1.5.0) = all.
+        assertEquals(
+            setOf(BubbleButton.PAUSE, BubbleButton.DRAW),
+            BubbleConfig.parseButtons("PAUSE,DRAW"),
+        )
+        assertEquals(BubbleButton.entries.toSet(), BubbleConfig.parseButtons(null))
+        // safeButtons enforces the same rule for direct construction.
+        assertEquals(
+            setOf(BubbleButton.STOP),
+            BubbleConfig(buttons = emptySet()).safeButtons)
+        assertEquals(
+            setOf(BubbleButton.PAUSE),
+            BubbleConfig(buttons = setOf(BubbleButton.PAUSE)).safeButtons)
     }
 
     @Test

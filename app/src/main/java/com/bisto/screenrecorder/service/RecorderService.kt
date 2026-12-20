@@ -40,6 +40,7 @@ import com.bisto.screenrecorder.core.CaptureScope
 import com.bisto.screenrecorder.core.EncoderCapabilityQuery
 import com.bisto.screenrecorder.core.CrashLog
 import com.bisto.screenrecorder.core.Format
+import com.bisto.screenrecorder.core.PausedFrameCounter
 import com.bisto.screenrecorder.core.RecordingStats
 import com.bisto.screenrecorder.core.Quality
 import com.bisto.screenrecorder.core.RecorderPhase
@@ -200,6 +201,8 @@ class RecorderService : Service() {
     private var facecam: FacecamOverlay? = null
     private var frameTee: FrameTee? = null
     private var lastFramesForwarded: Long = 0L
+    /** Frames forwarded while paused, excluded from [RecordingStats]. */
+    private val pausedFrames = PausedFrameCounter()
     private var watermark: WatermarkOverlay? = null
     private var shakeWatcher: ShakeWatcher? = null
     private var liveCaptions: LiveCaptions? = null
@@ -404,6 +407,7 @@ class RecorderService : Service() {
         sessionActive = true
         paused = false
         pausedAccumulatedMs = 0
+        pausedFrames.reset()
         countdownCancelled = false
         RecorderState.update {
             it.copy(
@@ -782,6 +786,7 @@ class RecorderService : Service() {
             return
         }
         paused = true
+        pausedFrames.onPause(frameTee?.framesForwarded ?: 0L)
         try { liveCaptions?.pause() } catch (_: Throwable) {}
         pauseStartedAtMs = SystemClock.elapsedRealtime()
         RecorderState.update { it.copy(phase = RecorderPhase.PAUSED) }
@@ -799,6 +804,7 @@ class RecorderService : Service() {
             return
         }
         pausedAccumulatedMs += SystemClock.elapsedRealtime() - pauseStartedAtMs
+        pausedFrames.onResume(frameTee?.framesForwarded ?: 0L)
         paused = false
         try { liveCaptions?.resume() } catch (_: Throwable) {}
         RecorderState.update { it.copy(phase = RecorderPhase.RECORDING) }
@@ -824,7 +830,8 @@ class RecorderService : Service() {
             }
             pipeline?.let { success = it.stop() || success }
         } finally {
-            lastFramesForwarded = frameTee?.framesForwarded ?: 0L
+            lastFramesForwarded = pausedFrames.effectiveFrames(
+                frameTee?.framesForwarded ?: 0L)
             try { frameTee?.stop() } catch (_: Throwable) {}
             frameTee = null
             mediaRecorder?.release()
@@ -891,12 +898,16 @@ class RecorderService : Service() {
             return
         }
         try {
-            if (!controller.wake(BubbleWakeSource.NOTIFICATION) &&
-                !controller.isShowing) {
-                // Wake refused (shouldn't happen for NOTIFICATION) or the
-                // overlay permission is missing so nothing attached.
+            controller.wake(BubbleWakeSource.NOTIFICATION)
+            if (!controller.isShowing) {
+                // Wake may report success in the state machine while
+                // nothing actually attached (overlay permission missing
+                // or addView failed) — say so instead of doing nothing.
                 if (!OverlayController.canDraw(this)) {
                     toast("Allow “display over other apps” to show floating controls")
+                } else {
+                    toast("Floating controls could not be shown — " +
+                        "use the notification Pause/Stop actions")
                 }
             }
         } catch (t: Throwable) {

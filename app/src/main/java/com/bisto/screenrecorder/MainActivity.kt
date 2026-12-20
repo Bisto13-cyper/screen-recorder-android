@@ -376,7 +376,9 @@ class MainActivity : ComponentActivity() {
             }
         }
     
-        handleOpenIntent(intent)
+        // Only a fresh create handles the launch intent; a recreation
+        // (rotation / process restore) must not replay Record/Library.
+        if (savedInstanceState == null) handleOpenIntent(intent)
     }
 
     @OptIn(ExperimentalMaterial3Api::class)
@@ -407,21 +409,30 @@ class MainActivity : ComponentActivity() {
      *  through the normal permission + consent flow; screenshot only works
      *  while a recording is running (honest toast otherwise). */
     private fun handleOpenIntent(intent: Intent?) {
-        when (intent?.action) {
+        val action = intent?.action
+        // Consume the intent so a later recreation / onNewIntent with
+        // the same intent cannot replay it.
+        intent?.action = Intent.ACTION_MAIN
+        when (action) {
             ACTION_OPEN_RECORD -> {
+                editingItem.value = null
                 tabState.intValue = 0
                 if (uiPrefsState.value.onboardingDone &&
                     !RecorderState.state.value.isActive) {
                     beginRecordFlow()
                 }
             }
-            ACTION_OPEN_LIBRARY -> tabState.intValue = 1
+            ACTION_OPEN_LIBRARY -> {
+                editingItem.value = null
+                tabState.intValue = 1
+            }
             ACTION_OPEN_SCREENSHOT -> {
                 if (RecorderState.state.value.phase == RecorderPhase.RECORDING ||
                     RecorderState.state.value.phase == RecorderPhase.PAUSED) {
                     startService(RecorderService.actionIntent(
                         this, RecorderService.ACTION_SCREENSHOT))
                 } else {
+                    editingItem.value = null
                     tabState.intValue = 0
                     toast("Screenshot works while recording — start a recording first.")
                 }

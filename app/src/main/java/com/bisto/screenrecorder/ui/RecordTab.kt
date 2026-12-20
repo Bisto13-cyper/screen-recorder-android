@@ -610,35 +610,47 @@ private fun MicLevelTest(onRequestMicPermission: () -> Unit) {
         if (!testing || !hasPermission) {
             onDispose { }
         } else {
-            var record: AudioRecord? = null
+            // The worker owns the AudioRecord end to end: dispose only
+            // flags + interrupts, because releasing from here raced
+            // worker creation (record still null -> leaked recorder
+            // holding the mic) and read() on a released recorder.
+            val disposed = java.util.concurrent.atomic.AtomicBoolean(false)
             val worker = thread(name = "mic-level-test", isDaemon = true) {
+                var record: AudioRecord? = null
                 try {
                     val minBuf = AudioRecord.getMinBufferSize(
                         44100, AudioFormat.CHANNEL_IN_MONO,
                         AudioFormat.ENCODING_PCM_16BIT)
-                    record = AudioRecord(
+                    val recorder = AudioRecord(
                         MediaRecorder.AudioSource.MIC, 44100,
                         AudioFormat.CHANNEL_IN_MONO,
                         AudioFormat.ENCODING_PCM_16BIT,
                         maxOf(minBuf, 4096))
-                    if (record?.state == AudioRecord.STATE_INITIALIZED) {
-                        record?.startRecording()
+                    record = recorder
+                    if (!disposed.get() &&
+                        recorder.state == AudioRecord.STATE_INITIALIZED) {
+                        recorder.startRecording()
                         val buffer = ShortArray(1024)
-                        while (!Thread.currentThread().isInterrupted) {
-                            val n = record?.read(buffer, 0, buffer.size) ?: -1
-                            if (n > 0) {
+                        while (!disposed.get() &&
+                            !Thread.currentThread().isInterrupted) {
+                            val n = recorder.read(buffer, 0, buffer.size)
+                            if (n > 0 && !disposed.get()) {
                                 level = NativeCore.levelRmsSafe(buffer.copyOf(n))
+                            } else if (n < 0) {
+                                break // read error; stop spinning
                             }
                         }
                     }
                 } catch (_: Throwable) {
                     // Level stays at 0; user sees no movement.
+                } finally {
+                    try { record?.stop() } catch (_: Throwable) {}
+                    try { record?.release() } catch (_: Throwable) {}
                 }
             }
             onDispose {
+                disposed.set(true)
                 worker.interrupt()
-                try { record?.stop() } catch (_: Throwable) {}
-                try { record?.release() } catch (_: Throwable) {}
                 level = 0f
             }
         }

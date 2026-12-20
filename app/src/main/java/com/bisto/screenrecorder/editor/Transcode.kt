@@ -496,6 +496,10 @@ object Transcode {
             var lastRenderedOutputUs = -1L
             var overlayKey: String? = null
             var overlayBitmap: Bitmap? = null
+            // Key whose render already failed (e.g. OOM): never retry
+            // it per frame — that spammed the log and re-allocated a
+            // full-frame bitmap for every frame of the export.
+            var failedOverlayKey: String? = null
             var lastReported = -1f
             val progressSpanUs = (durationUs - baseUs).coerceAtLeast(1)
 
@@ -610,27 +614,39 @@ object Transcode {
              */
             fun overlayFor(sourceMs: Long): Bitmap? {
                 if (!captionStyle.enabled && texts.isEmpty()) return null
+                var key: String? = null
                 return try {
                     val captionText = if (captionStyle.enabled) {
                         OverlayRenderer.activeCaption(captionSegments, sourceMs)
                     } else null
                     val active = OverlayRenderer.activeTexts(texts, sourceMs)
-                    val key = OverlayRenderer.cacheKey(
+                    key = OverlayRenderer.cacheKey(
                         outW, outH, captionText, captionStyle, active)
-                    if (key == overlayKey) {
-                        overlayBitmap
-                    } else {
-                        val previous = overlayBitmap
-                        overlayBitmap = OverlayRenderer.render(
-                            outW, outH, captionText, captionStyle, active)
-                        overlayKey = key
-                        // The GL texture holds its own copy of the old
-                        // bitmap; safe to recycle after replacement.
-                        if (previous !== overlayBitmap) previous?.recycle()
-                        overlayBitmap
+                    when {
+                        key == overlayKey -> overlayBitmap
+                        // This exact overlay already failed once; skip
+                        // it (no retry, no repeat log) until the
+                        // visible caption/text state changes the key.
+                        key == failedOverlayKey -> null
+                        else -> {
+                            val previous = overlayBitmap
+                            overlayBitmap = OverlayRenderer.render(
+                                outW, outH, captionText, captionStyle, active)
+                            overlayKey = key
+                            // The GL texture holds its own copy of the
+                            // old bitmap; safe to recycle after
+                            // replacement.
+                            if (previous !== overlayBitmap) {
+                                previous?.recycle()
+                            }
+                            overlayBitmap
+                        }
                     }
                 } catch (t: Throwable) {
-                    CrashLog.logError("Transcode.overlay", t)
+                    if (key != null && key != failedOverlayKey) {
+                        failedOverlayKey = key
+                        CrashLog.logError("Transcode.overlay", t)
+                    }
                     null
                 }
             }

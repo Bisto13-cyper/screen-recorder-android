@@ -10,6 +10,7 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import com.bisto.screenrecorder.core.CrashLog
 import java.io.File
+import java.util.Locale
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.abs
@@ -310,16 +311,29 @@ object AudioWaveform {
         return decoded
     }
 
+    /**
+     * Cache text for [peaks]. Locale.US always: a comma-decimal locale
+     * (e.g. German) would write "0,5000" and corrupt the comma-joined
+     * format on read-back. Pure/testable.
+     */
+    fun encodePeaks(peaks: FloatArray): String =
+        peaks.joinToString(",") { "%.4f".format(Locale.US, it) }
+
+    /** Inverse of [encodePeaks]; null unless exactly [buckets] values. */
+    fun decodePeaks(text: String, buckets: Int): FloatArray? {
+        val values = text.split(',')
+            .mapNotNull { it.trim().toFloatOrNull() }
+        if (values.size != buckets) return null
+        return FloatArray(buckets) {
+            val v = values[it]
+            if (v.isFinite()) v.coerceIn(0f, 1f) else 0f
+        }
+    }
+
     private fun readCache(context: Context, recordingName: String,
                           buckets: Int): FloatArray? = try {
         val file = cacheFile(context, recordingName, buckets)
-        if (!file.isFile) null else {
-            val values = file.readText().split(',')
-                .mapNotNull { it.trim().toFloatOrNull() }
-            if (values.size == buckets) {
-                FloatArray(buckets) { values[it].coerceIn(0f, 1f) }
-            } else null
-        }
+        if (!file.isFile) null else decodePeaks(file.readText(), buckets)
     } catch (_: Throwable) {
         null
     }
@@ -329,7 +343,7 @@ object AudioWaveform {
         try {
             val file = cacheFile(context, recordingName, buckets)
             file.parentFile?.mkdirs()
-            file.writeText(peaks.joinToString(",") { "%.4f".format(it) })
+            file.writeText(encodePeaks(peaks))
         } catch (_: Throwable) {
             // Cache write failure only costs a re-decode next time.
         }

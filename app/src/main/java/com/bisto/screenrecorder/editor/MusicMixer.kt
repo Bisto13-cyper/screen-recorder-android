@@ -275,7 +275,11 @@ object MusicMixer {
                                 val mixed = originalChunk[index] *
                                     originalGain +
                                     musicChunk[index] * musicGain
-                                val clamped = mixed.coerceIn(-1f, 1f)
+                                // NaN (corrupt float PCM) must become
+                                // silence: roundToInt() throws on NaN.
+                                val clamped = if (mixed.isFinite()) {
+                                    mixed.coerceIn(-1f, 1f)
+                                } else 0f
                                 input.putShort(
                                     (clamped * 32767f).roundToInt()
                                         .coerceIn(-32768, 32767).toShort())
@@ -501,7 +505,8 @@ private class PcmSource private constructor(
             if (frames == 0) null else FloatArray(frames * 2) { index ->
                 val frame = index / 2
                 val channel = if (channelCount == 1) 0 else index % 2
-                samples[frame * channelCount + channel].coerceIn(-1f, 1f)
+                val sample = samples[frame * channelCount + channel]
+                if (sample.isFinite()) sample.coerceIn(-1f, 1f) else 0f
             }
         } else {
             val shorts = ordered.asShortBuffer()
@@ -523,51 +528,72 @@ private class PcmSource private constructor(
     }
 
     companion object {
-        fun openUri(context: Context, uri: Uri): PcmSource? = try {
-            val extractor = MediaExtractor().apply {
-                setDataSource(context, uri, null)
+        fun openUri(context: Context, uri: Uri): PcmSource? {
+            val extractor = MediaExtractor()
+            return try {
+                extractor.setDataSource(context, uri, null)
+                open(extractor)
+            } catch (t: Throwable) {
+                // open() releases on its own failures; a setDataSource
+                // failure lands here with the extractor still ours.
+                try { extractor.release() } catch (_: Throwable) {}
+                CrashLog.logError("MusicMixer.openUri", t)
+                null
             }
-            open(extractor)
-        } catch (t: Throwable) {
-            CrashLog.logError("MusicMixer.openUri", t)
-            null
         }
 
-        fun openFile(file: File): PcmSource? = try {
-            val extractor = MediaExtractor().apply {
-                setDataSource(file.absolutePath)
+        fun openFile(file: File): PcmSource? {
+            val extractor = MediaExtractor()
+            return try {
+                extractor.setDataSource(file.absolutePath)
+                open(extractor)
+            } catch (t: Throwable) {
+                try { extractor.release() } catch (_: Throwable) {}
+                CrashLog.logError("MusicMixer.openFile", t)
+                null
             }
-            open(extractor)
-        } catch (t: Throwable) {
-            CrashLog.logError("MusicMixer.openFile", t)
-            null
         }
 
+        /**
+         * Takes ownership of [extractor]: on success the returned
+         * source owns it (and the decoder); on any failure both are
+         * released here, never leaked.
+         */
         private fun open(extractor: MediaExtractor): PcmSource? {
-            var audioIndex = -1
-            for (i in 0 until extractor.trackCount) {
-                val mime = extractor.getTrackFormat(i)
-                    .getString(MediaFormat.KEY_MIME).orEmpty()
-                if (mime.startsWith("audio/")) {
-                    audioIndex = i
-                    break
+            var decoder: MediaCodec? = null
+            return try {
+                var audioIndex = -1
+                for (i in 0 until extractor.trackCount) {
+                    val mime = extractor.getTrackFormat(i)
+                        .getString(MediaFormat.KEY_MIME).orEmpty()
+                    if (mime.startsWith("audio/")) {
+                        audioIndex = i
+                        break
+                    }
                 }
+                if (audioIndex < 0) {
+                    extractor.release()
+                    return null
+                }
+                val format = extractor.getTrackFormat(audioIndex)
+                val mime = format.getString(MediaFormat.KEY_MIME)
+                if (mime == null) {
+                    extractor.release()
+                    return null
+                }
+                extractor.selectTrack(audioIndex)
+                val codec = MediaCodec.createDecoderByType(mime)
+                decoder = codec
+                codec.configure(format, null, null, 0)
+                codec.start()
+                PcmSource(extractor, codec, format)
+            } catch (t: Throwable) {
+                try { decoder?.stop() } catch (_: Throwable) {}
+                try { decoder?.release() } catch (_: Throwable) {}
+                try { extractor.release() } catch (_: Throwable) {}
+                CrashLog.logError("MusicMixer.open", t)
+                null
             }
-            if (audioIndex < 0) {
-                extractor.release()
-                return null
-            }
-            val format = extractor.getTrackFormat(audioIndex)
-            val mime = format.getString(MediaFormat.KEY_MIME)
-            if (mime == null) {
-                extractor.release()
-                return null
-            }
-            extractor.selectTrack(audioIndex)
-            val decoder = MediaCodec.createDecoderByType(mime)
-            decoder.configure(format, null, null, 0)
-            decoder.start()
-            return PcmSource(extractor, decoder, format)
         }
 
         private fun intOr(format: MediaFormat, key: String,

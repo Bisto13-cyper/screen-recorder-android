@@ -3,6 +3,10 @@
 <resources>
     <string name="app_name">Leklaro Recorder</string>
     <string name="tile_label">تسجيل الشاشة</string>
+    <string name="notification_channel_name">التسجيل</string>
+    <string name="notification_channel_desc">يظهر أثناء التسجيل، مع إجراءَي الإيقاف المؤقت والإيقاف.</string>
+    <string name="touch_indicator_label">مؤشر اللمس من Leklaro</string>
+    <string name="touch_indicator_description">يرسم تموّجًا في موضع النقر، فقط أثناء تسجيل Leklaro Recorder، حتى يتمكن المشاهدون من متابعة لمساتك. يتطلب أندرويد الوصول إلى محتوى النافذة للإبلاغ عن موضع النقر؛ تستخدم هذه الخدمة موضع العنصر المنقور فقط لرسم التموّج. لا تقرأ النصوص أو ما تكتبه أبدًا، ولا تفعل شيئًا عندما لا تكون تسجّل. أثناء التسجيل تحفظ وقت كل نقرة وموضعها في تخزين خاص بالتطبيق حتى يتمكن المحرر من التقريب التلقائي إلى نقراتك؛ ولا تغادر هذه البيانات الجهاز أبدًا.</string>
     <string name="shortcut_record">تسجيل</string>
     <string name="shortcut_record_long">بدء التسجيل (يُفتح حوار الموافقة)</string>
     <string name="shortcut_library">المكتبة</string>

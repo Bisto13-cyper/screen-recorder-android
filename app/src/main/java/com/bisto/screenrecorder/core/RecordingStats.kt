@@ -23,3 +23,40 @@ data class RecordingStats(
             achievedFps, targetFps, estimatedDropped)
     else "Frame stats unavailable for this capture path"
 }
+
+/**
+ * Excludes frames forwarded while paused from the stats: the GL tee
+ * keeps forwarding during a pause, but the recorded duration excludes
+ * paused time, so counting those frames would inflate achieved fps.
+ * Snapshot the tee counter on pause, fold the delta in on resume;
+ * [effectiveFrames] also handles stopping while still paused. Pure.
+ */
+class PausedFrameCounter {
+    private var pausedFrames: Long = 0L
+    private var framesAtPauseStart: Long? = null
+
+    fun reset() {
+        pausedFrames = 0L
+        framesAtPauseStart = null
+    }
+
+    fun onPause(totalFrames: Long) {
+        if (framesAtPauseStart == null) framesAtPauseStart = totalFrames
+    }
+
+    fun onResume(totalFrames: Long) {
+        framesAtPauseStart?.let { start ->
+            pausedFrames += (totalFrames - start).coerceAtLeast(0L)
+        }
+        framesAtPauseStart = null
+    }
+
+    /** [totalFrames] minus every frame forwarded while paused. */
+    fun effectiveFrames(totalFrames: Long): Long {
+        val inCurrentPause = framesAtPauseStart?.let { start ->
+            (totalFrames - start).coerceAtLeast(0L)
+        } ?: 0L
+        return (totalFrames - pausedFrames - inCurrentPause)
+            .coerceAtLeast(0L)
+    }
+}
