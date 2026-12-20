@@ -48,6 +48,9 @@ class FrameTee(
     @Volatile private var screenshotCallback: ((Bitmap?) -> Unit)? = null
     private val frameLock = Object()
     @Volatile private var frameAvailable = false
+    /** Frames forwarded to the encoder (1.5.0 recording stats). */
+    @Volatile var framesForwarded: Long = 0
+        private set
 
     /**
      * Start the GL thread and wait until [inputSurface] exists.
@@ -177,6 +180,7 @@ class FrameTee(
                     EGLExt.eglPresentationTimeANDROID(display, eglSurface, lastTimestampNs)
                 }
                 if (hadFrame) {
+                    framesForwarded++
                     if (!EGL14.eglSwapBuffers(display, eglSurface)) {
                         Log.w(TAG, "eglSwapBuffers failed: " +
                             Integer.toHexString(EGL14.eglGetError()))

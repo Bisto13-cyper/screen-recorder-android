@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Card
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
@@ -41,6 +42,7 @@ import com.bisto.screenrecorder.core.ModePreset
 import com.bisto.screenrecorder.core.Quality
 import com.bisto.screenrecorder.core.RecordingSettings
 import com.bisto.screenrecorder.core.Resolution
+import com.bisto.screenrecorder.core.UiPrefs
 import com.bisto.screenrecorder.overlay.OverlayController
 
 @Composable
@@ -49,6 +51,8 @@ fun SettingsTab(
     onSettingsChange: (RecordingSettings) -> Unit,
     onRequestMicPermission: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
+    uiPrefs: UiPrefs = UiPrefs(),
+    onUiPrefsChange: (UiPrefs) -> Unit = {},
 ) {
     val context = LocalContext.current
     val micGranted = ContextCompat.checkSelfPermission(
@@ -59,17 +63,22 @@ fun SettingsTab(
         ) == PackageManager.PERMISSION_GRANTED
     val overlayGranted = OverlayController.canDraw(context)
 
+    val spacing = LocalUiSpacing.current
     Column(
         modifier = Modifier.fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+            .padding(spacing.screen.dp),
+        verticalArrangement = Arrangement.spacedBy(spacing.section.dp),
     ) {
+        AppearanceSection(uiPrefs, onUiPrefsChange)
+        LanguageSection(uiPrefs, onUiPrefsChange)
+        BubbleSection(settings, onSettingsChange)
+
         SectionTitle("Default recording setup")
         Text(
             "These defaults are used every time you open the app; " +
                 "you can still change them per recording on the Record tab.",
-            color = LeklaroColors.Muted, fontSize = 13.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp,
         )
         ChipRow(
             label = "Default mode",
@@ -118,11 +127,11 @@ fun SettingsTab(
         ) { onSettingsChange(settings.copy(internalGain = it)) }
         Text(
             "Gains apply when mixing internal + microphone (soft-clipped in the Rust core).",
-            color = LeklaroColors.Muted, fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp,
         )
 
         SectionTitle("Floating controls")
-        Card(colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
             modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(
@@ -135,7 +144,7 @@ fun SettingsTab(
                         Text(
                             "Draggable timer with Pause/Stop while recording. " +
                                 "The notification controls always stay available.",
-                            color = LeklaroColors.Muted, fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp,
                         )
                     }
                     Switch(
@@ -156,7 +165,7 @@ fun SettingsTab(
                             "Front-camera window burned into the recording. " +
                                 "Needs camera permission and the overlay bubble. " +
                                 "Toggle any time from the bubble's 🎥 Face button.",
-                            color = LeklaroColors.Muted, fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp,
                         )
                     }
                     Switch(
@@ -186,7 +195,7 @@ fun SettingsTab(
         BackupSection()
 
         SectionTitle("Permissions")
-        Card(colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
             modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 PermissionRow(
@@ -216,13 +225,13 @@ fun SettingsTab(
                 Text(
                     "Screen capture itself is approved per session in Android's " +
                         "own dialog — it is not a standing permission.",
-                    color = LeklaroColors.Muted, fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp,
                 )
             }
         }
 
         SectionTitle("Privacy")
-        Card(colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
             modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("• Local only: this app has no internet permission and uploads nothing.")
@@ -238,19 +247,19 @@ fun SettingsTab(
         DiagnosticsCard()
 
         SectionTitle("About")
-        Card(colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
             modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("Leklaro Recorder 1.4.0", fontWeight = FontWeight.SemiBold)
+                Text("Leklaro Recorder 1.5.0", fontWeight = FontWeight.SemiBold)
                 Text(
                     if (NativeCore.isNativeLoaded)
                         "Rust recorder-core: loaded (native audio mixing)"
                     else
                         "Rust recorder-core: not loaded (Kotlin fallback active)",
-                    color = LeklaroColors.Muted, fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp,
                 )
                 Text("Kotlin + Compose • Rust audio core • MediaProjection",
-                    color = LeklaroColors.Muted, fontSize = 13.sp)
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
             }
         }
         Spacer(Modifier.height(8.dp))
@@ -264,7 +273,7 @@ private fun GainSlider(label: String, value: Float, onChange: (Float) -> Unit) {
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Text(label, color = LeklaroColors.Muted, fontSize = 13.sp)
+            Text(label, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
             Text("%.2f×".format(value), fontSize = 13.sp)
         }
         Slider(
@@ -294,7 +303,7 @@ private fun PermissionRow(
                 fontWeight = FontWeight.SemiBold,
                 color = if (granted) LeklaroColors.Success else LeklaroColors.Warning,
             )
-            Text(why, color = LeklaroColors.Muted, fontSize = 12.sp)
+            Text(why, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
         }
         if (!granted) {
             OutlinedButton(onClick = onRequest) { Text("Allow") }
@@ -308,7 +317,7 @@ private fun DiagnosticsCard() {
     val context = LocalContext.current
     var refreshKey by remember { mutableStateOf(0) }
     val lastEntry = remember(refreshKey) { CrashLog.lastEntry(context) }
-    Card(colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Last error / crash log", fontWeight = FontWeight.SemiBold)
@@ -316,7 +325,7 @@ private fun DiagnosticsCard() {
                 lastEntry?.take(1200)
                     ?: "No errors recorded yet. If recording fails, the exact " +
                         "error will appear here — share it when reporting a bug.",
-                color = LeklaroColors.Muted, fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp,
             )
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedButton(
@@ -344,7 +353,7 @@ private fun DiagnosticsCard() {
             Text(
                 "Stored only on this device (filesDir/crash-log.txt); " +
                     "nothing is uploaded automatically.",
-                color = LeklaroColors.Muted, fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp,
             )
         }
     }

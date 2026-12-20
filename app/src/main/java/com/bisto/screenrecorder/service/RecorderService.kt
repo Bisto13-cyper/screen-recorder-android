@@ -31,10 +31,16 @@ import com.bisto.screenrecorder.MainActivity
 import com.bisto.screenrecorder.R
 import com.bisto.screenrecorder.audio.PcmMuxerPipeline
 import com.bisto.screenrecorder.core.AudioSource
+import com.bisto.screenrecorder.core.BubbleConfig
+import com.bisto.screenrecorder.core.BubbleEdge
+import com.bisto.screenrecorder.core.BubbleMode
+import com.bisto.screenrecorder.core.BubbleVisibilityState
+import com.bisto.screenrecorder.core.BubbleWakeSource
 import com.bisto.screenrecorder.core.CaptureScope
 import com.bisto.screenrecorder.core.EncoderCapabilityQuery
 import com.bisto.screenrecorder.core.CrashLog
 import com.bisto.screenrecorder.core.Format
+import com.bisto.screenrecorder.core.RecordingStats
 import com.bisto.screenrecorder.core.Quality
 import com.bisto.screenrecorder.core.RecorderPhase
 import com.bisto.screenrecorder.core.RecorderState
@@ -90,6 +96,8 @@ class RecorderService : Service() {
         const val ACTION_TOGGLE_PAUSE = "com.bisto.screenrecorder.TOGGLE_PAUSE"
         const val ACTION_SCREENSHOT = "com.bisto.screenrecorder.SCREENSHOT"
         const val ACTION_BOOKMARK = "com.bisto.screenrecorder.BOOKMARK"
+        /** Wake a dot/hidden bubble (notification "Show controls", QS tile). */
+        const val ACTION_SHOW_CONTROLS = "com.bisto.screenrecorder.SHOW_CONTROLS"
 
         const val EXTRA_RESULT_CODE = "resultCode"
         const val EXTRA_RESULT_DATA = "resultData"
@@ -120,6 +128,14 @@ class RecorderService : Service() {
         const val EXTRA_CAPTION_LANGUAGE = "captionLanguage"
         const val EXTRA_SMART = "smartAnalysis"
         const val EXTRA_CAPTURE_SCOPE = "captureScope"
+        const val EXTRA_BUBBLE_MODE = "bubbleMode"
+        const val EXTRA_BUBBLE_IDLE = "bubbleIdleSeconds"
+        const val EXTRA_BUBBLE_EDGE = "bubbleEdge"
+        const val EXTRA_BUBBLE_SIZE = "bubbleSizeDp"
+        const val EXTRA_BUBBLE_OPACITY = "bubbleOpacity"
+        const val EXTRA_BUBBLE_COLOR = "bubbleColorArgb"
+        const val EXTRA_BUBBLE_BUTTONS = "bubbleButtons"
+        const val EXTRA_BUBBLE_SHAKE_WAKE = "bubbleShakeWake"
 
         fun startIntent(
             context: Context,
@@ -157,6 +173,14 @@ class RecorderService : Service() {
             putExtra(EXTRA_CAPTION_LANGUAGE, settings.captionLanguage)
             putExtra(EXTRA_SMART, settings.smartAnalysis)
             putExtra(EXTRA_CAPTURE_SCOPE, settings.captureScope.name)
+            putExtra(EXTRA_BUBBLE_MODE, settings.bubbleMode.name)
+            putExtra(EXTRA_BUBBLE_IDLE, settings.bubbleIdleSeconds)
+            putExtra(EXTRA_BUBBLE_EDGE, settings.bubbleEdge.name)
+            putExtra(EXTRA_BUBBLE_SIZE, settings.bubbleSizeDp)
+            putExtra(EXTRA_BUBBLE_OPACITY, settings.bubbleOpacity)
+            putExtra(EXTRA_BUBBLE_COLOR, settings.bubbleColorArgb)
+            putExtra(EXTRA_BUBBLE_BUTTONS, BubbleConfig.encodeButtons(settings.bubbleButtons))
+            putExtra(EXTRA_BUBBLE_SHAKE_WAKE, settings.bubbleShakeWake)
         }
 
         fun actionIntent(context: Context, action: String): Intent =
@@ -169,9 +193,13 @@ class RecorderService : Service() {
     private var mediaRecorder: MediaRecorder? = null
     private var pipeline: PcmMuxerPipeline? = null
     private var overlay: OverlayController? = null
+    /** Last bubble state reported by the overlay; drives notification actions. */
+    @Volatile private var bubbleState: BubbleVisibilityState =
+        BubbleVisibilityState.HIDDEN
     private var drawing: DrawingOverlay? = null
     private var facecam: FacecamOverlay? = null
     private var frameTee: FrameTee? = null
+    private var lastFramesForwarded: Long = 0L
     private var watermark: WatermarkOverlay? = null
     private var shakeWatcher: ShakeWatcher? = null
     private var liveCaptions: LiveCaptions? = null
@@ -283,6 +311,7 @@ class RecorderService : Service() {
             ACTION_TOGGLE_PAUSE -> if (paused) resumeRecording() else pauseRecording()
             ACTION_SCREENSHOT -> takeScreenshot()
             ACTION_BOOKMARK -> addBookmark()
+            ACTION_SHOW_CONTROLS -> showControls()
             ACTION_STOP -> {
                 if (RecorderState.state.value.phase == RecorderPhase.COUNTDOWN) {
                     countdownCancelled = true
@@ -347,6 +376,18 @@ class RecorderService : Service() {
             captionLanguage = intent.getStringExtra(EXTRA_CAPTION_LANGUAGE) ?: "",
             smartAnalysis = intent.getBooleanExtra(EXTRA_SMART, true),
             captureScope = enumOr(EXTRA_CAPTURE_SCOPE, intent, CaptureScope.ENTIRE_SCREEN),
+            bubbleMode = enumOr(EXTRA_BUBBLE_MODE, intent, BubbleMode.AUTO_HIDE),
+            bubbleIdleSeconds = intent.getIntExtra(
+                EXTRA_BUBBLE_IDLE, BubbleConfig.DEFAULT_IDLE_SECONDS),
+            bubbleEdge = enumOr(EXTRA_BUBBLE_EDGE, intent, BubbleEdge.RIGHT),
+            bubbleSizeDp = intent.getIntExtra(EXTRA_BUBBLE_SIZE, BubbleConfig.DEFAULT_SIZE_DP),
+            bubbleOpacity = intent.getFloatExtra(
+                EXTRA_BUBBLE_OPACITY, BubbleConfig.DEFAULT_OPACITY),
+            bubbleColorArgb = intent.getIntExtra(
+                EXTRA_BUBBLE_COLOR, BubbleConfig.DEFAULT_COLOR_ARGB),
+            bubbleButtons = BubbleConfig.parseButtons(
+                intent.getStringExtra(EXTRA_BUBBLE_BUTTONS)),
+            bubbleShakeWake = intent.getBooleanExtra(EXTRA_BUBBLE_SHAKE_WAKE, false),
         )
         val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
         val resultData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -406,6 +447,11 @@ class RecorderService : Service() {
             return
         }
 
+        // Bubble visibility (1.5.0): overlayEnabled is the master switch;
+        // bubbleMode decides ALWAYS pill / AUTO_HIDE edge dot / HIDDEN (no
+        // window at all while recording). The controller exists in HIDDEN
+        // mode too so notification/QS/shake can wake it temporarily.
+        bubbleState = BubbleVisibilityState.HIDDEN
         if (settings.overlayEnabled) {
             overlay = OverlayController(
                 context = this,
@@ -420,27 +466,39 @@ class RecorderService : Service() {
                 onScreenshot = { takeScreenshot() },
                 onBookmark = { addBookmark() },
                 onFacecam = { toggleFacecam() },
+                config = BubbleConfig.fromSettings(settings),
+                onVisibilityChanged = { state ->
+                    bubbleState = state
+                    // Swap Shot/Mark <-> "Show controls" as the bubble
+                    // hides/wakes. Guarded inside updateNotification.
+                    updateNotification()
+                },
             ).also {
-                try { it.show() } catch (t: Throwable) {
+                try { it.show(countdown = settings.countdownSec > 0) } catch (t: Throwable) {
                     // Overlay is optional; never let it kill a recording.
                     CrashLog.logError("Overlay show", t, settingsSummary())
                 }
             }
         }
-        if (settings.overlayEnabled) {
-            // Drawing canvas: annotations visible (and captured) while
-            // inactive touches pass through to the recorded app.
+        // The visibility callback fires during show() before `overlay` is
+        // assigned; refresh once so "Show controls" is present from the
+        // first notification in AUTO_HIDE/HIDDEN.
+        updateNotification()
+        // Drawing/facecam are independent of the bubble: hiding the bubble
+        // (or turning the overlay toggle off) must not take them away.
+        // Both still need the draw-over-apps permission; their show()
+        // guards that. The drawing canvas is transparent + non-touchable
+        // until activated from the bubble.
+        try {
+            drawing = DrawingOverlay(this).also { it.show() }
+        } catch (t: Throwable) {
+            CrashLog.logError("DrawingOverlay show", t, settingsSummary())
+        }
+        if (settings.facecamEnabled) {
             try {
-                drawing = DrawingOverlay(this).also { it.show() }
+                facecam = FacecamOverlay(this).also { it.show() }
             } catch (t: Throwable) {
-                CrashLog.logError("DrawingOverlay show", t, settingsSummary())
-            }
-            if (settings.facecamEnabled) {
-                try {
-                    facecam = FacecamOverlay(this).also { it.show() }
-                } catch (t: Throwable) {
-                    CrashLog.logError("FacecamOverlay show", t, settingsSummary())
-                }
+                CrashLog.logError("FacecamOverlay show", t, settingsSummary())
             }
         }
         if (settings.watermarkEnabled && settings.watermarkText.isNotBlank()) {
@@ -457,11 +515,25 @@ class RecorderService : Service() {
                 CrashLog.logError("WatermarkOverlay show", t, settingsSummary())
             }
         }
-        if (settings.shakeToStop) {
+        // Shake watcher runs for shake-to-stop and/or shake-to-wake.
+        // Precedence: if the bubble is dot/hidden and shake-to-wake is on,
+        // the shake wakes it (no toast — a toast would land in the video);
+        // only a shake while the bubble is visible (or wake disabled)
+        // falls through to shake-to-stop.
+        val shakeWakeArmed = settings.bubbleShakeWake && settings.overlayEnabled &&
+            settings.bubbleMode != BubbleMode.ALWAYS
+        if (settings.shakeToStop || shakeWakeArmed) {
             try {
                 shakeWatcher = ShakeWatcher(this) {
-                    toast("Shake detected — stopping recording")
-                    thread(name = "leklaro-shake-stop") { stopRecording() }
+                    val woke = try { overlay?.onShake() == true }
+                    catch (t: Throwable) {
+                        CrashLog.logError("Shake wake", t, settingsSummary())
+                        false
+                    }
+                    if (!woke && settings.shakeToStop) {
+                        toast("Shake detected — stopping recording")
+                        thread(name = "leklaro-shake-stop") { stopRecording() }
+                    }
                 }.also { it.start() }
             } catch (t: Throwable) {
                 CrashLog.logError("ShakeWatcher start", t, settingsSummary())
@@ -493,6 +565,9 @@ class RecorderService : Service() {
                 beginEncodingWithFallback()
                 if (!sessionActive) return@thread
                 recordingStartedAtMs = SystemClock.elapsedRealtime()
+                // AUTO_HIDE: dot -> pill briefly, then idle back to dot.
+                // HIDDEN: stays gone. No-op when there was no countdown.
+                overlay?.onRecordingStarted()
                 captionSegments.clear()
                 energySamples.clear()
                 startCaptionsIfEnabled()
@@ -749,6 +824,7 @@ class RecorderService : Service() {
             }
             pipeline?.let { success = it.stop() || success }
         } finally {
+            lastFramesForwarded = frameTee?.framesForwarded ?: 0L
             try { frameTee?.stop() } catch (_: Throwable) {}
             frameTee = null
             mediaRecorder?.release()
@@ -779,6 +855,8 @@ class RecorderService : Service() {
                     elapsedMs = 0,
                     lastSavedUri = uri,
                     lastSavedName = name,
+                    lastStats = RecordingStats(
+                        finalDurationMs, lastFramesForwarded, settings.fps),
                     errorMessage = reason,
                 )
             }
@@ -800,6 +878,32 @@ class RecorderService : Service() {
     }
 
     // ---------------- V2 creator tools ----------------
+
+    /**
+     * Notification "Show controls" / QS tile: wake a dot/hidden bubble.
+     * Runs on the main thread (onStartCommand), as wake() requires.
+     */
+    private fun showControls() {
+        if (!sessionActive) return
+        val controller = overlay
+        if (controller == null) {
+            toast("Floating controls are off — use the notification or open Leklaro Recorder")
+            return
+        }
+        try {
+            if (!controller.wake(BubbleWakeSource.NOTIFICATION) &&
+                !controller.isShowing) {
+                // Wake refused (shouldn't happen for NOTIFICATION) or the
+                // overlay permission is missing so nothing attached.
+                if (!OverlayController.canDraw(this)) {
+                    toast("Allow “display over other apps” to show floating controls")
+                }
+            }
+        } catch (t: Throwable) {
+            CrashLog.logError("Show controls", t, settingsSummary())
+        }
+        updateNotification()
+    }
 
     private fun toggleFacecam() {
         try {
@@ -971,7 +1075,8 @@ class RecorderService : Service() {
     private fun settingsSummary(): String =
         "audio=${settings.audioSource} res=${settings.resolution} fps=${settings.fps} " +
             "quality=${settings.quality} countdown=${settings.countdownSec} " +
-            "overlay=${settings.overlayEnabled} scope=${settings.captureScope} " +
+            "overlay=${settings.overlayEnabled} bubble=${settings.bubbleMode}/$bubbleState " +
+            "scope=${settings.captureScope} " +
             "capturedVisible=$capturedContentVisible " +
             "capturedSize=${lastCapturedWidth}x$lastCapturedHeight"
 
@@ -1167,7 +1272,19 @@ class RecorderService : Service() {
         } else if (state.phase == RecorderPhase.PAUSED) {
             builder.addAction(0, "Resume", actionPending(ACTION_RESUME, 2))
         }
-        if (state.phase == RecorderPhase.RECORDING || state.phase == RecorderPhase.PAUSED) {
+        // Android surfaces at most ~3 notification actions, so while the
+        // bubble is a dot/hidden "Show controls" takes the Shot/Mark slots
+        // (both are one tap away once the bubble is back). During countdown
+        // in AUTO_HIDE/HIDDEN it is offered too — the only on-screen way
+        // back besides Stop.
+        val bubbleAway = overlay != null &&
+            bubbleState != BubbleVisibilityState.VISIBLE
+        if (bubbleAway && (state.phase == RecorderPhase.COUNTDOWN ||
+                state.phase == RecorderPhase.RECORDING ||
+                state.phase == RecorderPhase.PAUSED)) {
+            builder.addAction(0, "Show controls", actionPending(ACTION_SHOW_CONTROLS, 6))
+        } else if (state.phase == RecorderPhase.RECORDING ||
+            state.phase == RecorderPhase.PAUSED) {
             builder.addAction(0, "📷 Shot", actionPending(ACTION_SCREENSHOT, 4))
             builder.addAction(0, "🔖 Mark", actionPending(ACTION_BOOKMARK, 5))
         }

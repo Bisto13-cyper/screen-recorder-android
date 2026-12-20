@@ -133,6 +133,31 @@ data class RecordingSettings(
     val captionLanguage: String = "",
     /** Energy sampling + auto chapters/highlights after recording. */
     val smartAnalysis: Boolean = true,
+    // ---- 1.5.0 bubble visibility (see core/BubbleVisibility.kt) ----
+    /**
+     * Floating-controls behaviour. [overlayEnabled] stays the master
+     * switch: when it is off there is no bubble in any mode (drawing,
+     * facecam, watermark and captions are independent of both).
+     */
+    val bubbleMode: BubbleMode = BubbleMode.AUTO_HIDE,
+    /** Idle seconds before AUTO_HIDE shrinks / a woken bubble re-hides. */
+    val bubbleIdleSeconds: Int = BubbleConfig.DEFAULT_IDLE_SECONDS,
+    /** Edge the auto-hide dot hugs. */
+    val bubbleEdge: BubbleEdge = BubbleEdge.RIGHT,
+    /** Bubble size in dp (edge dot is ~half, clamped tappable). */
+    val bubbleSizeDp: Int = BubbleConfig.DEFAULT_SIZE_DP,
+    /** Bubble opacity 0.30–1.0. */
+    val bubbleOpacity: Float = BubbleConfig.DEFAULT_OPACITY,
+    /** Bubble background, opaque ARGB; opacity applied separately. */
+    val bubbleColorArgb: Int = BubbleConfig.DEFAULT_COLOR_ARGB,
+    /** Buttons shown in the expanded bubble (any subset, may be empty). */
+    val bubbleButtons: Set<BubbleButton> = BubbleButton.entries.toSet(),
+    /**
+     * Opt-in: a firm shake wakes a dot/hidden bubble. Off by default so
+     * existing shake-to-stop behaviour is unchanged; when both are on,
+     * the first shake wakes and a later shake (bubble visible) stops.
+     */
+    val bubbleShakeWake: Boolean = false,
 ) {
     fun applyPreset(preset: ModePreset): RecordingSettings = copy(
         mode = preset,
@@ -442,6 +467,22 @@ class SettingsStore(context: Context) {
             captionOverlay = prefs.getBoolean("captionOverlay", d.captionOverlay),
             captionLanguage = prefs.getString("captionLanguage", d.captionLanguage) ?: d.captionLanguage,
             smartAnalysis = prefs.getBoolean("smartAnalysis", d.smartAnalysis),
+            bubbleMode = enum("bubbleMode", BubbleMode.entries.toTypedArray(), d.bubbleMode),
+            bubbleIdleSeconds = prefs.getInt("bubbleIdleSeconds", d.bubbleIdleSeconds)
+                .coerceIn(BubbleConfig.MIN_IDLE_SECONDS, BubbleConfig.MAX_IDLE_SECONDS),
+            bubbleEdge = enum("bubbleEdge", BubbleEdge.entries.toTypedArray(), d.bubbleEdge),
+            bubbleSizeDp = prefs.getInt("bubbleSizeDp", d.bubbleSizeDp)
+                .coerceIn(BubbleConfig.MIN_SIZE_DP, BubbleConfig.MAX_SIZE_DP),
+            bubbleOpacity = prefs.getFloat("bubbleOpacity", d.bubbleOpacity)
+                .let { if (it.isNaN()) d.bubbleOpacity else it }
+                .coerceIn(BubbleConfig.MIN_OPACITY, BubbleConfig.MAX_OPACITY),
+            bubbleColorArgb = prefs.getInt("bubbleColorArgb", d.bubbleColorArgb),
+            // Missing key (pre-1.5.0 prefs) = all buttons; "" = none.
+            bubbleButtons = BubbleConfig.parseButtons(
+                if (prefs.contains("bubbleButtons")) prefs.getString("bubbleButtons", "")
+                else null,
+            ),
+            bubbleShakeWake = prefs.getBoolean("bubbleShakeWake", d.bubbleShakeWake),
         )
     }
 
@@ -479,6 +520,14 @@ class SettingsStore(context: Context) {
             .putBoolean("captionOverlay", s.captionOverlay)
             .putString("captionLanguage", s.captionLanguage)
             .putBoolean("smartAnalysis", s.smartAnalysis)
+            .putString("bubbleMode", s.bubbleMode.name)
+            .putInt("bubbleIdleSeconds", s.bubbleIdleSeconds)
+            .putString("bubbleEdge", s.bubbleEdge.name)
+            .putInt("bubbleSizeDp", s.bubbleSizeDp)
+            .putFloat("bubbleOpacity", s.bubbleOpacity)
+            .putInt("bubbleColorArgb", s.bubbleColorArgb)
+            .putString("bubbleButtons", BubbleConfig.encodeButtons(s.bubbleButtons))
+            .putBoolean("bubbleShakeWake", s.bubbleShakeWake)
             .apply()
     }
 }

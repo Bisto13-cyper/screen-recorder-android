@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -42,7 +43,7 @@ fun LockScreen(
         Text("🔒 Locked", fontSize = 26.sp, fontWeight = FontWeight.Bold)
         Text(
             "Enter your PIN to open Library & Settings.",
-            color = LeklaroColors.Muted, fontSize = 14.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 14.sp,
             modifier = Modifier.padding(vertical = 12.dp),
         )
         OutlinedTextField(

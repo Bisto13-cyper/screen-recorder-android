@@ -8,12 +8,14 @@ Record gaming, tutorials, presentations — with microphone, internal
 > **Privacy contract.** Every session starts from Android's own
 > screen-capture consent dialog. While recording, a persistent notification
 > (with Pause/Stop) is always visible, plus an optional floating overlay
-> bubble. There is no hidden/stealth mode, no bypassing of protected
-> (DRM/secure) content — it appears black exactly as Android enforces —
-> and no uploading: the app has **no INTERNET permission** and recordings
-> stay on the device in `Movies/ScreenRecorder`.
+> bubble that can auto-hide to a tiny edge dot or be hidden entirely while
+> recording (1.5.0) — the notification and Android's own capture
+> indicators always remain, so recording is never stealth. No bypassing
+> of protected (DRM/secure) content — it appears black exactly as Android
+> enforces — and no uploading: the app has **no INTERNET permission** and
+> recordings stay on the device in `Movies/ScreenRecorder`.
 
-## Features (V1–V4 + Single-app / Auto-zoom / V5 Backup / 4K·120, 1.4.0)
+## Features (V1–V5 + 1.5.0 UI/customize, hidden bubble, pro editor)
 
 - **Modes:** Gaming (60 fps, internal audio, high quality), Tutorial
   (internal + mic, crisp), Presentation (mic, balanced), Silent.
@@ -31,6 +33,28 @@ Record gaming, tutorials, presentations — with microphone, internal
 - **Controls:** big record button, persistent notification actions,
   draggable floating overlay bubble (timer, pause, stop, minimise),
   Quick Settings tile that opens the app.
+- **🎨 Customize (1.5.0):** themes Leklaro/Dark/Light/AMOLED, accent
+  colour (swatches or custom hex), corner radius, density, haptics,
+  language English/العربية (RTL)/Deutsch for core UI, first-run
+  onboarding, home-screen widget, launcher shortcuts
+  (Record/Library/Screenshot), post-record quick-actions sheet with
+  achieved-fps stats.
+- **✂ Pro editor (1.5.0):** thumbnail + waveform timeline with fast
+  scrub, split-at-playhead, ripple-delete middle segments, undo/redo,
+  draft autosave, one-tap export presets (WhatsApp/Shorts/TikTok/
+  Original) + batch queue, GL filters, caption burn-in styling, text
+  overlays, music/voiceover mix. Preview does not show effects
+  (export-only); originals never modified.
+- **🫧 Bubble visibility (1.5.0):** Always show / **Auto-hide** (default:
+  shrinks to a tiny edge dot after a few idle seconds; tap the dot, use
+  the notification's "Show controls", or an optional shake to wake it —
+  the dot still appears in entire-screen recordings) / **Hidden while
+  recording** (no bubble window at all, so it cannot appear in the video;
+  control via notification / QS tile / optional shake, woken bubble
+  re-hides after idle). Edge, idle seconds, size, opacity, colour and
+  which buttons the bubble shows are adjustable. Countdown numerals show
+  only in Always mode. Drawing/facecam/watermark/captions are unaffected.
+  Pause pins a visible bubble but never resurrects a hidden one.
 - **Library:** recordings from `Movies/ScreenRecorder` with thumbnails,
   duration/size/date, play, share, delete, search, sort.
 - **Settings:** defaults, mix gains, overlay toggle, permission status
@@ -402,3 +426,12 @@ Common cases:
 29. 1.4.0 4K/120: on a capable device pick 4K and 120 fps (or see the
     disabled reason), record 30 s → plays smoothly, file size ≈ estimate;
     device stays usable (heat warning was honest).
+30. 1.5.0 bubble: Auto-hide → dot after idle, tap/notification wakes;
+    Hidden → no bubble in video, stop from notification; shake-wake
+    opt-in does not stop on first shake.
+31. 1.5.0 customize: switch theme/accent/language (Arabic RTL),
+    onboarding re-open, widget + shortcuts open the right tab.
+32. 1.5.0 editor: timeline thumbnails/waveform load, split +
+    ripple-delete + undo, Shorts export with captions/text/filter,
+    WhatsApp preset size, music mix, draft survives reopening editor,
+    batch-export two presets.

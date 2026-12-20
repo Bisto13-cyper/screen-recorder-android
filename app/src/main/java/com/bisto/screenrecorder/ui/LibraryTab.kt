@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -47,6 +48,7 @@ import com.bisto.screenrecorder.core.BookmarkStore
 import com.bisto.screenrecorder.core.Format
 import com.bisto.screenrecorder.core.SmartStore
 import com.bisto.screenrecorder.core.SmartText
+import com.bisto.screenrecorder.core.StrKey
 import com.bisto.screenrecorder.core.TranscriptSegment
 import com.bisto.screenrecorder.library.LibrarySort
 import com.bisto.screenrecorder.library.RecordingItem
@@ -143,7 +145,7 @@ fun LibraryTab(
         reloadCounter++
     }
 
-    Column(Modifier.fillMaxSize().padding(16.dp),
+    Column(Modifier.fillMaxSize().padding(LocalUiSpacing.current.screen.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -230,7 +232,7 @@ fun LibraryTab(
             ) {
                 Text(
                     "${selected.size} selected",
-                    color = LeklaroColors.Muted,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.weight(1f),
                 )
                 OutlinedButton(
@@ -262,35 +264,25 @@ fun LibraryTab(
         }
 
         when {
-            visible == null -> Text("Loading…", color = LeklaroColors.Muted)
-            visible.isEmpty() -> Card(
-                colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(Modifier.padding(20.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        when {
-                            favoritesOnly -> "No favorites yet"
-                            query.isNotBlank() -> "No matches"
-                            else -> "No recordings yet"
-                        },
-                        fontWeight = FontWeight.Bold, fontSize = 17.sp,
-                    )
-                    Text(
-                        when {
-                            favoritesOnly ->
-                                "Tap the ☆ on a recording to favorite it."
-                            query.isNotBlank() ->
-                                "Nothing matches \"$query\" in names, transcripts or tags."
-                            else ->
-                                "Recordings you make appear here and in " +
-                                    "Movies/ScreenRecorder, visible to your gallery app."
-                        },
-                        color = LeklaroColors.Muted,
-                    )
-                }
-            }
+            visible == null -> Text(tr(StrKey.LOADING), color = MaterialTheme.colorScheme.onSurfaceVariant)
+            visible.isEmpty() -> EmptyState(
+                glyph = when {
+                    favoritesOnly -> "☆"
+                    query.isNotBlank() -> "🔍"
+                    else -> "🎬"
+                },
+                title = when {
+                    favoritesOnly -> tr(StrKey.NO_FAVORITES)
+                    query.isNotBlank() -> tr(StrKey.NO_MATCHES)
+                    else -> tr(StrKey.EMPTY_LIBRARY)
+                },
+                body = when {
+                    favoritesOnly -> "Tap the ☆ on a recording to favorite it."
+                    query.isNotBlank() ->
+                        "Nothing matches \"$query\" in names, transcripts or tags."
+                    else -> tr(StrKey.EMPTY_LIBRARY_BODY)
+                },
+            )
             else -> LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 items(visible, key = { it.uri.toString() }) { item ->
                     val uriKey = item.uri.toString()
@@ -480,8 +472,8 @@ private fun RecordingRow(
     }
     Card(
         colors = CardDefaults.cardColors(
-            containerColor = if (isSelected) LeklaroColors.Panel2
-                             else LeklaroColors.Panel),
+            containerColor = if (isSelected) MaterialTheme.colorScheme.surfaceVariant
+                             else MaterialTheme.colorScheme.surface),
         modifier = Modifier.fillMaxWidth()
             .then(if (selectMode) Modifier.clickable { onToggleSelect() }
                   else Modifier),
@@ -507,7 +499,7 @@ private fun RecordingRow(
                         modifier = Modifier.fillMaxSize(),
                     )
                 } else {
-                    Text("▶", fontSize = 26.sp, color = LeklaroColors.Cyan)
+                    Text("▶", fontSize = 26.sp, color = MaterialTheme.colorScheme.primary)
                 }
             }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -523,21 +515,21 @@ private fun RecordingRow(
                             if (isFavorite) "★" else "☆",
                             fontSize = 20.sp,
                             color = if (isFavorite) LeklaroColors.Warning
-                                    else LeklaroColors.Muted,
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 }
                 Text(
                     "${Format.duration(item.durationMs)} • ${Format.bytes(item.sizeBytes)}" +
                         if (item.width > 0) " • ${item.width}×${item.height}" else "",
-                    color = LeklaroColors.Muted, fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp,
                 )
-                Text(dateText, color = LeklaroColors.Muted, fontSize = 12.sp)
+                Text(dateText, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
                 if (hasTranscript || tags.isNotEmpty()) {
                     Text(
                         (if (hasTranscript) "💬 transcript  " else "") +
                             tags.joinToString(" ") { "#$it" },
-                        color = LeklaroColors.Cyan, fontSize = 12.sp, maxLines = 1,
+                        color = MaterialTheme.colorScheme.primary, fontSize = 12.sp, maxLines = 1,
                     )
                 }
                 if (!selectMode) {

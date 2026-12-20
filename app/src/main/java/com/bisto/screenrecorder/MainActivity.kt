@@ -13,24 +13,41 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.bisto.screenrecorder.core.AudioSource
@@ -40,11 +57,17 @@ import com.bisto.screenrecorder.core.RecorderPhase
 import com.bisto.screenrecorder.core.RecorderState
 import com.bisto.screenrecorder.core.RecordingSettings
 import com.bisto.screenrecorder.core.SettingsStore
+import com.bisto.screenrecorder.core.StrKey
+import com.bisto.screenrecorder.core.UiPrefs
+import com.bisto.screenrecorder.core.UiPrefsStore
 import com.bisto.screenrecorder.core.AppLockStore
 import com.bisto.screenrecorder.overlay.OverlayController
 import com.bisto.screenrecorder.service.RecorderService
 import com.bisto.screenrecorder.ui.LeklaroColors
 import com.bisto.screenrecorder.ui.LeklaroTheme
+import com.bisto.screenrecorder.ui.Onboarding
+import com.bisto.screenrecorder.ui.rememberHaptic
+import com.bisto.screenrecorder.ui.tr
 import com.bisto.screenrecorder.library.RecordingItem
 import com.bisto.screenrecorder.ui.EditorTab
 import com.bisto.screenrecorder.ui.LibraryTab
@@ -65,6 +88,16 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var settingsStore: SettingsStore
     private var settingsState = mutableStateOf(RecordingSettings())
+    private lateinit var uiPrefsStore: UiPrefsStore
+    private var uiPrefsState = mutableStateOf(UiPrefs())
+    private var tabState = mutableIntStateOf(0)
+
+    companion object {
+        // Launcher shortcuts (res/xml/shortcuts.xml) + home widget.
+        const val ACTION_OPEN_RECORD = "com.bisto.screenrecorder.action.RECORD"
+        const val ACTION_OPEN_LIBRARY = "com.bisto.screenrecorder.action.LIBRARY"
+        const val ACTION_OPEN_SCREENSHOT = "com.bisto.screenrecorder.action.SCREENSHOT"
+    }
     private var pendingRecordAfterPermissions = false
     private var pendingRecordAfterNotification = false
     private var pendingRecordAfterCamera = false
@@ -144,42 +177,136 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+    @OptIn(ExperimentalMaterial3Api::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         settingsStore = SettingsStore(this)
         settingsState.value = settingsStore.load()
+        uiPrefsStore = UiPrefsStore(this)
+        uiPrefsState.value = uiPrefsStore.load()
 
         setContent {
-            LeklaroTheme {
+            LeklaroTheme(uiPrefsState.value) {
                 val recorderState by RecorderState.state.collectAsState()
-                var tab by remember { mutableIntStateOf(0) }
+                var tab by tabState
                 val settings = settingsState.value
+                val haptic = rememberHaptic()
+
+                if (!uiPrefsState.value.onboardingDone) {
+                    Onboarding(onDone = {
+                        updateUiPrefs(uiPrefsState.value.copy(onboardingDone = true))
+                    })
+                    return@LeklaroTheme
+                }
+
+                // Post-record quick actions: once per newly saved recording.
+                var sheetForUri by remember { mutableStateOf<Uri?>(null) }
+                var lastSheetUri by remember { mutableStateOf<Uri?>(null) }
+                LaunchedEffect(recorderState.lastSavedUri, recorderState.phase) {
+                    val uri = recorderState.lastSavedUri
+                    if (uri != null && uri != lastSheetUri &&
+                        recorderState.phase == RecorderPhase.IDLE) {
+                        lastSheetUri = uri
+                        sheetForUri = uri
+                    }
+                }
+                sheetForUri?.let { uri ->
+                    ModalBottomSheet(
+                        onDismissRequest = { sheetForUri = null },
+                        sheetState = rememberModalBottomSheetState(),
+                    ) {
+                        Column(
+                            Modifier.fillMaxWidth().padding(horizontal = 24.dp)
+                                .padding(bottom = 32.dp),
+                        ) {
+                            Text("✓ " + tr(StrKey.SAVED_TITLE),
+                                fontWeight = FontWeight.Bold, fontSize = 18.sp,
+                                color = LeklaroColors.Success)
+                            recorderState.lastSavedName?.let { name ->
+                                Text(name, color = MaterialTheme.colorScheme
+                                    .onSurfaceVariant, fontSize = 13.sp)
+                            }
+                            recorderState.lastStats?.let { stats ->
+                                Text(stats.summary(), color = MaterialTheme
+                                    .colorScheme.onSurfaceVariant, fontSize = 12.sp)
+                            }
+                            Spacer(Modifier.height(16.dp))
+                            Row {
+                                Button(onClick = {
+                                    haptic(); sheetForUri = null; shareRecording(uri)
+                                }) { Text(tr(StrKey.SHARE)) }
+                                Spacer(Modifier.size(10.dp))
+                                OutlinedButton(onClick = {
+                                    haptic(); sheetForUri = null; tab = 1
+                                }) { Text(tr(StrKey.OPEN_LIBRARY)) }
+                                Spacer(Modifier.size(10.dp))
+                                OutlinedButton(onClick = {
+                                    haptic(); sheetForUri = null; tab = 0
+                                    beginRecordFlow()
+                                }) { Text(tr(StrKey.RECORD_AGAIN)) }
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            OutlinedButton(onClick = { sheetForUri = null }) {
+                                Text(tr(StrKey.DISMISS))
+                            }
+                        }
+                    }
+                }
 
                 Scaffold(
                     topBar = { AppBar() },
                     bottomBar = {
-                        NavigationBar(containerColor = LeklaroColors.Panel) {
+                        val navColors = NavigationBarItemDefaults.colors(
+                            selectedIconColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                            selectedTextColor = MaterialTheme.colorScheme.primary,
+                            indicatorColor = MaterialTheme.colorScheme.primaryContainer,
+                            unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                            unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        NavigationBar(
+                            containerColor = MaterialTheme.colorScheme.surface,
+                            tonalElevation = 3.dp,
+                        ) {
                             NavigationBarItem(
                                 selected = tab == 0,
-                                onClick = { tab = 0 },
-                                icon = { Text("●", color = LeklaroColors.RecordRed) },
-                                label = { Text("Record") },
+                                onClick = { haptic(); tab = 0 },
+                                colors = navColors,
+                                icon = {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text("●", fontSize = 20.sp,
+                                            color = LeklaroColors.RecordRed)
+                                        if (recorderState.isActive) {
+                                            Box(Modifier.size(26.dp).clip(CircleShape)
+                                                .background(LeklaroColors.RecordRed
+                                                    .copy(alpha = 0.25f)))
+                                        }
+                                    }
+                                },
+                                label = { Text(tr(StrKey.RECORD),
+                                    fontWeight = if (tab == 0) FontWeight.Bold
+                                    else FontWeight.Normal) },
                             )
                             NavigationBarItem(
                                 selected = tab == 1,
-                                onClick = { tab = 1 },
-                                icon = { Text("▦") },
-                                label = { Text("Library") },
+                                onClick = { haptic(); tab = 1 },
+                                colors = navColors,
+                                icon = { Text("▦", fontSize = 20.sp) },
+                                label = { Text(tr(StrKey.LIBRARY),
+                                    fontWeight = if (tab == 1) FontWeight.Bold
+                                    else FontWeight.Normal) },
                             )
                             NavigationBarItem(
                                 selected = tab == 2,
-                                onClick = { tab = 2 },
-                                icon = { Text("⚙") },
-                                label = { Text("Settings") },
+                                onClick = { haptic(); tab = 2 },
+                                colors = navColors,
+                                icon = { Text("⚙", fontSize = 20.sp) },
+                                label = { Text(tr(StrKey.SETTINGS),
+                                    fontWeight = if (tab == 2) FontWeight.Bold
+                                    else FontWeight.Normal) },
                             )
                         }
                     },
-                    containerColor = LeklaroColors.Navy,
+                    containerColor = MaterialTheme.colorScheme.background,
                 ) { padding ->
                     Column(Modifier.padding(padding)) {
                         val editing = editingItem.value
@@ -230,6 +357,8 @@ class MainActivity : ComponentActivity() {
                             else -> SettingsTab(
                                 settings = settings,
                                 onSettingsChange = { updateSettings(it) },
+                                uiPrefs = uiPrefsState.value,
+                                onUiPrefsChange = { updateUiPrefs(it) },
                                 onRequestMicPermission = {
                                     micPermissionLauncher.launch(
                                         Manifest.permission.RECORD_AUDIO)
@@ -246,6 +375,8 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    
+        handleOpenIntent(intent)
     }
 
     @OptIn(ExperimentalMaterial3Api::class)
@@ -256,13 +387,64 @@ class MainActivity : ComponentActivity() {
                 Column {
                     Text("◆ Leklaro Recorder", fontWeight = FontWeight.Bold,
                         fontSize = 19.sp, color = MaterialTheme.colorScheme.onSurface)
-                    Text("Ideas, unfolded — on video",
-                        fontSize = 12.sp, color = LeklaroColors.Muted)
+                    Text(tr(StrKey.TAGLINE),
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             },
             colors = TopAppBarDefaults.topAppBarColors(
-                containerColor = LeklaroColors.Panel),
+                containerColor = MaterialTheme.colorScheme.surface),
         )
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleOpenIntent(intent)
+    }
+
+    /** Launcher shortcut / widget entry points. Recording still goes
+     *  through the normal permission + consent flow; screenshot only works
+     *  while a recording is running (honest toast otherwise). */
+    private fun handleOpenIntent(intent: Intent?) {
+        when (intent?.action) {
+            ACTION_OPEN_RECORD -> {
+                tabState.intValue = 0
+                if (uiPrefsState.value.onboardingDone &&
+                    !RecorderState.state.value.isActive) {
+                    beginRecordFlow()
+                }
+            }
+            ACTION_OPEN_LIBRARY -> tabState.intValue = 1
+            ACTION_OPEN_SCREENSHOT -> {
+                if (RecorderState.state.value.phase == RecorderPhase.RECORDING ||
+                    RecorderState.state.value.phase == RecorderPhase.PAUSED) {
+                    startService(RecorderService.actionIntent(
+                        this, RecorderService.ACTION_SCREENSHOT))
+                } else {
+                    tabState.intValue = 0
+                    toast("Screenshot works while recording — start a recording first.")
+                }
+            }
+        }
+    }
+
+    private fun shareRecording(uri: Uri) {
+        try {
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = "video/mp4"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(send, "Share recording"))
+        } catch (t: Throwable) {
+            toast("Could not share: ${t.message ?: "no app available"}")
+        }
+    }
+
+    private fun updateUiPrefs(prefs: UiPrefs) {
+        uiPrefsState.value = prefs.normalized()
+        uiPrefsStore.save(uiPrefsState.value)
     }
 
     private fun updateSettings(settings: RecordingSettings) {

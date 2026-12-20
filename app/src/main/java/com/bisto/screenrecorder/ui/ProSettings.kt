@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -81,21 +82,21 @@ fun CustomModesSection(
         }
     }
     SectionTitle("My modes")
-    Card(colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (modes.isEmpty()) {
                 Text("Save the current setup (audio, resolution, fps, quality, " +
                     "countdown, overlay, facecam, touch indicator, watermark) " +
                     "as a named mode and re-apply it in one tap.",
-                    color = LeklaroColors.Muted, fontSize = 13.sp)
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
             }
             for (mode in modes) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text(mode.name, fontWeight = FontWeight.SemiBold)
                         Text("${mode.audioSource} • ${mode.resolution} • ${mode.fps} fps",
-                            color = LeklaroColors.Muted, fontSize = 12.sp)
+                            color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
                     }
                     OutlinedButton(onClick = {
                         onSettingsChange(mode.applyTo(settings).copy(
@@ -164,7 +165,7 @@ fun AdvancedAudioSection(
     onSettingsChange: (RecordingSettings) -> Unit,
 ) {
     SectionTitle("Advanced audio")
-    Card(colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             ToggleRow(
@@ -213,7 +214,7 @@ fun OverlayProSection(
             catch (_: Throwable) { false })
     }
     SectionTitle("Watermark & touch indicator")
-    Card(colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             ToggleRow(
@@ -238,14 +239,14 @@ fun OverlayProSection(
                 ) { onSettingsChange(settings.copy(
                     watermarkPosition = WatermarkPosition.entries[it])) }
                 Text("Size ${settings.watermarkSizeSp.toInt()} sp",
-                    color = LeklaroColors.Muted, fontSize = 13.sp)
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
                 Slider(
                     value = settings.watermarkSizeSp,
                     onValueChange = { onSettingsChange(settings.copy(watermarkSizeSp = it)) },
                     valueRange = 10f..40f,
                 )
                 Text("Opacity ${(settings.watermarkOpacity * 100).toInt()}%",
-                    color = LeklaroColors.Muted, fontSize = 13.sp)
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
                 Slider(
                     value = settings.watermarkOpacity,
                     onValueChange = { onSettingsChange(settings.copy(watermarkOpacity = it)) },
@@ -318,16 +319,16 @@ fun StorageSection(
         catch (_: Throwable) { -1L }
     }
     SectionTitle("Storage manager")
-    Card(colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("${items.size} recordings • ${Format.bytes(StoragePolicy.totalBytes(policyItems))} used",
                 fontWeight = FontWeight.SemiBold)
             Text("Free space: ${Format.bytes(freeBytes)}",
-                color = LeklaroColors.Muted, fontSize = 13.sp)
+                color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
             val largest = StoragePolicy.largest(policyItems, 5)
             if (largest.isNotEmpty()) {
-                Text("Largest:", color = LeklaroColors.Muted, fontSize = 13.sp)
+                Text("Largest:", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
                 for (item in largest) {
                     Row(Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween) {
@@ -359,7 +360,7 @@ fun StorageSection(
                 freeWarnMb = listOf(0, 200, 500, 1000)[it])) }
             Text("Auto-delete never touches ★ favorites and only runs when " +
                 "you tap Clean up now and confirm.",
-                color = LeklaroColors.Muted, fontSize = 12.sp)
+                color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
             OutlinedButton(
                 enabled = settings.autoDeleteDays > 0 || settings.keepLastN > 0,
                 onClick = {
@@ -426,7 +427,7 @@ fun AppLockSection() {
     var pin by remember { mutableStateOf("") }
     var status by remember { mutableStateOf<String?>(null) }
     SectionTitle("App lock")
-    Card(colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(
@@ -435,7 +436,7 @@ fun AppLockSection() {
                 else "Protect Library & Settings with a PIN (stored salted + " +
                     "hashed, never in plain text). Biometric unlock is " +
                     "offered on the lock screen when available.",
-                color = LeklaroColors.Muted, fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp,
             )
             OutlinedTextField(
                 value = pin,
@@ -496,7 +497,7 @@ internal fun ToggleRow(
     ) {
         Column(Modifier.weight(1f)) {
             Text(title, fontWeight = FontWeight.SemiBold)
-            Text(desc, color = LeklaroColors.Muted, fontSize = 12.sp)
+            Text(desc, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
         }
         Switch(checked = checked, onCheckedChange = onChange)
     }
@@ -513,7 +514,7 @@ fun CaptionsSection(
         "ar-EG" to "العربية", "de-DE" to "Deutsch", "fr-FR" to "Français",
         "es-ES" to "Español")
     SectionTitle("Smart features (V4)")
-    Card(colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             ToggleRow(
@@ -669,7 +670,7 @@ fun BackupSection() {
     }
 
     SectionTitle("Backup & restore (V5)")
-    Card(colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(
@@ -679,7 +680,7 @@ fun BackupSection() {
                     "phone or keeping a safe copy. It also contains the " +
                     "app-lock PIN hash, so the password matters. Nothing " +
                     "is uploaded anywhere; you choose where the file goes.",
-                color = LeklaroColors.Muted, fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp,
             )
 
             // ---- export ----
@@ -745,7 +746,7 @@ fun BackupSection() {
                 "Pick a .leklaro-backup file. It is verified and " +
                     "previewed first — nothing changes until you confirm " +
                     "merge or replace.",
-                color = LeklaroColors.Muted, fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp,
             )
             OutlinedTextField(
                 value = restorePassword,
@@ -776,7 +777,7 @@ fun BackupSection() {
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     CircularProgressIndicator()
-                    Text(label, color = LeklaroColors.Muted, fontSize = 13.sp)
+                    Text(label, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
                 }
             }
             status?.let { Text(it, color = LeklaroColors.Success, fontSize = 13.sp) }
@@ -832,7 +833,7 @@ fun BackupSection() {
                                 "Recordings already here are not deleted; " +
                                 "exact duplicates are skipped."
                         },
-                        color = LeklaroColors.Muted, fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp,
                     )
                     Text(
                         "Restart the app after restoring so every screen " +

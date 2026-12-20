@@ -13,8 +13,8 @@ android {
         applicationId = "com.bisto.screenrecorder"
         minSdk = 29
         targetSdk = 35
-        versionCode = 6
-        versionName = "1.4.0"
+        versionCode = 7
+        versionName = "1.5.0"
 
         // Native Rust core (scripts/build-rust.sh fills jniLibs; gitignored).
         ndk {

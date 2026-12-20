@@ -2,6 +2,7 @@ package com.bisto.screenrecorder.editor
 
 import android.content.ContentValues
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.SurfaceTexture
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
@@ -18,12 +19,15 @@ import android.opengl.EGLExt
 import android.opengl.EGLSurface
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
+import android.opengl.GLUtils
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.view.Surface
 import com.bisto.screenrecorder.core.CrashLog
+import com.bisto.screenrecorder.core.TranscriptSegment
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -56,6 +60,15 @@ import kotlin.math.roundToInt
  *   requested start: up to one GOP (typically 1-2 s) of the preceding
  *   "silence" may survive at each join, audio included so A/V stay in
  *   sync. Frame-exact joins would need the decode/encode path.
+ *
+ * - [exportEdited] is the 1.5.0 session export: trim + ripple-deleted
+ *   ranges (frames in deleted ranges are decoded but not rendered, so
+ *   joins stay decodable; audio samples there are dropped and the rest
+ *   rebased back-to-back), a GL filter preset, burned-in captions/text
+ *   (bitmap overlay quad), an export preset's geometry/bitrate/fps caps,
+ *   and an optional music/voiceover mix (see [MusicMixer]). With the
+ *   Original preset and no effects/music it stays a lossless sample
+ *   copy via [silenceTrim].
  *
  * Both write a new pending MediaStore entry in Movies/ScreenRecorder and
  * publish it only on success; the original is never modified. Both are
@@ -158,6 +171,113 @@ object Transcode {
     }
 
     /**
+     * Export one [EditSession] (Recorder 1.5.0): applies trim, ripple
+     * deletions, filter, caption burn-in ([segments] + session style),
+     * text overlays and the [preset] geometry/caps, publishing
+     * [outName] in Movies/ScreenRecorder. The original is never
+     * modified; progress/cancel behave as in [cropResize].
+     *
+     * Path selection (see [ExportPresets.plan]): Original preset with
+     * only trim/ripple/splits is a lossless sample copy; anything else
+     * re-encodes through the GL pipeline. A music track additionally
+     * renders to a cache temp file first, then [MusicMixer] mixes the
+     * picked audio over/under the original and publishes the result —
+     * if mixing fails the temp file is deleted and the failure reported
+     * (no half-mixed file is published).
+     */
+    fun exportEdited(
+        context: Context,
+        uri: Uri,
+        session: EditSession,
+        segments: List<TranscriptSegment>,
+        durationMs: Long,
+        outName: String,
+        preset: ExportPreset = session.preset,
+        onProgress: (Float) -> Unit = {},
+        isCancelled: () -> Boolean = { false },
+    ): Result<Uri> {
+        val duration = if (durationMs > 0) durationMs
+            else probeDurationMs(context, uri) ?: 0L
+        if (duration <= 0) {
+            return failure("exportEdited",
+                "Could not read the recording's duration.")
+        }
+        val keepRanges = session.keepRanges(duration)
+        if (keepRanges.isEmpty() ||
+            keepRanges.sumOf { it.last - it.first } < 300
+        ) {
+            return failure("exportEdited",
+                "Nothing left to export: the trim/ripple deletions " +
+                    "remove (almost) the whole recording.")
+        }
+        val plan = ExportPresets.plan(preset, outName, session)
+        val name = sanitizeOutName(outName, plan.outputName)
+        if (!plan.needsReencode) {
+            return silenceTrim(context, uri, keepRanges, name,
+                onProgress, isCancelled)
+        }
+        val musicUri = session.musicUri?.let {
+            try { Uri.parse(it) } catch (_: Throwable) { null }
+        }
+        if (musicUri == null) {
+            return transcodeViewport(
+                context = context, uri = uri,
+                aspect = plan.aspect, maxLongEdge = plan.maxLongEdge,
+                outName = name, viewportProvider = null,
+                opLabel = "exportEdited",
+                fallbackName = plan.outputName,
+                failurePrefix = "Export",
+                onProgress = onProgress, isCancelled = isCancelled,
+                keepRanges = keepRanges, filter = session.filter,
+                captionStyle = session.caption,
+                captionSegments = segments, texts = session.texts,
+                bitrateCapBps = plan.bitrateCapBps, fpsCap = plan.fpsCap,
+            )
+        }
+        // Music: render the edited video+original audio to a temp file,
+        // then mix. Progress: render 0..70%, mix 70..100%.
+        val tempDir = File(context.cacheDir, "editor-export")
+        val tempFile = File(tempDir,
+            "mix_${System.currentTimeMillis()}.mp4")
+        try {
+            tempDir.mkdirs()
+            val rendered = transcodeViewport(
+                context = context, uri = uri,
+                aspect = plan.aspect, maxLongEdge = plan.maxLongEdge,
+                outName = name, viewportProvider = null,
+                opLabel = "exportEdited",
+                fallbackName = plan.outputName,
+                failurePrefix = "Export",
+                onProgress = { reportProgress(onProgress, it * 0.7f) },
+                isCancelled = isCancelled,
+                keepRanges = keepRanges, filter = session.filter,
+                captionStyle = session.caption,
+                captionSegments = segments, texts = session.texts,
+                bitrateCapBps = plan.bitrateCapBps, fpsCap = plan.fpsCap,
+                outputFile = tempFile,
+            )
+            rendered.getOrElse { return Result.failure(it) }
+            if (cancelled(isCancelled)) {
+                return failure("exportEdited", "Export cancelled.")
+            }
+            return MusicMixer.mix(
+                context = context,
+                videoFile = tempFile,
+                musicUri = musicUri,
+                musicVolume = session.musicVolume,
+                originalVolume = session.originalVolume,
+                outName = name,
+                onProgress = {
+                    reportProgress(onProgress, 0.7f + it * 0.3f)
+                },
+                isCancelled = isCancelled,
+            )
+        } finally {
+            try { tempFile.delete() } catch (_: Throwable) {}
+        }
+    }
+
+    /**
      * Shared decode/GL/encode pipeline. With [viewportProvider] null the
      * crop is the static centered [aspect] rectangle ([cropResize]);
      * otherwise [aspect] is ignored, the output is the full display
@@ -178,6 +298,14 @@ object Transcode {
         failurePrefix: String,
         onProgress: (Float) -> Unit,
         isCancelled: () -> Boolean,
+        keepRanges: List<LongRange>? = null,
+        filter: FilterPreset = FilterPreset.NONE,
+        captionStyle: CaptionStyle = CaptionStyle(),
+        captionSegments: List<TranscriptSegment> = emptyList(),
+        texts: List<TextOverlay> = emptyList(),
+        bitrateCapBps: Int = 0,
+        fpsCap: Int = 0,
+        outputFile: File? = null,
     ): Result<Uri> {
         var videoExtractor: MediaExtractor? = null
         var audioExtractor: MediaExtractor? = null
@@ -251,13 +379,28 @@ object Transcode {
             }
             val durationUs = longOrNull(srcFormat, MediaFormat.KEY_DURATION)
                 ?: (probeDurationMs(context, uri)?.times(1000) ?: 0L)
-            val frameRate = (intOrNull(srcFormat, MediaFormat.KEY_FRAME_RATE) ?: 30)
-                .coerceIn(1, 60)
-            val bitRate = estimateBitRate(
+            val sourceFrameRate =
+                (intOrNull(srcFormat, MediaFormat.KEY_FRAME_RATE) ?: 30)
+                    .coerceIn(1, 60)
+            // Preset fps cap: frames closer together than the cap are
+            // decoded but not rendered (see the frame loop).
+            val frameRate = if (fpsCap > 0) {
+                minOf(sourceFrameRate, fpsCap)
+            } else sourceFrameRate
+            val estimatedBitRate = estimateBitRate(
                 sourceBitRate = intOrNull(srcFormat, MediaFormat.KEY_BIT_RATE),
                 cropPixels = rect[2].toLong() * rect[3].toLong(),
                 outW = outW, outH = outH, frameRate = frameRate,
             )
+            val bitRate = if (bitrateCapBps > 0) {
+                minOf(estimatedBitRate, bitrateCapBps)
+            } else estimatedBitRate
+            // Ripple-delete / trim: source ms -> output ms (null = cut).
+            val timeMap = keepRanges?.let { TimeMap(it) }
+            if (timeMap != null && timeMap.totalOutputMs <= 0) {
+                return failure(opLabel,
+                    "Nothing left to export after trim/ripple deletions.")
+            }
 
             val audioEx = if (audioIndices.isEmpty()) null else {
                 MediaExtractor().apply { setDataSource(context, uri, null) }
@@ -275,16 +418,32 @@ object Transcode {
             val baseUs = listOf(firstVideoUs, firstAudioUs)
                 .filter { it >= 0 }.minOrNull() ?: 0L
 
-            val pending = insertPendingVideo(
-                context, sanitizeOutName(outName, fallbackName))
-                ?: return failure(
-                    opLabel, "Could not create the output in Movies/ScreenRecorder.")
-            pendingUri = pending
-            val pfdLocal = context.contentResolver.openFileDescriptor(pending, "w")
-                ?: return failure(opLabel, "Could not open the output file for writing.")
-            pfd = pfdLocal
-            val muxerLocal = MediaMuxer(
-                pfdLocal.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            // Output is a pending MediaStore entry, or a plain temp file
+            // when a second pass (music mix) will publish the result.
+            val pending: Uri
+            val muxerLocal: MediaMuxer
+            if (outputFile != null) {
+                outputFile.parentFile?.mkdirs()
+                pending = Uri.fromFile(outputFile)
+                muxerLocal = MediaMuxer(
+                    outputFile.absolutePath,
+                    MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            } else {
+                pending = insertPendingVideo(
+                    context, sanitizeOutName(outName, fallbackName))
+                    ?: return failure(
+                        opLabel,
+                        "Could not create the output in Movies/ScreenRecorder.")
+                pendingUri = pending
+                val pfdLocal = context.contentResolver
+                    .openFileDescriptor(pending, "w")
+                    ?: return failure(
+                        opLabel, "Could not open the output file for writing.")
+                pfd = pfdLocal
+                muxerLocal = MediaMuxer(
+                    pfdLocal.fileDescriptor,
+                    MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            }
             muxer = muxerLocal
             muxerLocal.setOrientationHint(0) // rotation already baked in
 
@@ -312,6 +471,7 @@ object Transcode {
                 outW = outW, outH = outH,
                 srcW = srcW, srcH = srcH,
                 texCoords = texCoordsForCrop(rect, displayW, displayH, rotation),
+                filter = filter,
             )
             gl = glLocal
             glLocal.prepare()
@@ -333,6 +493,9 @@ object Transcode {
                 audioMaxInputSize.coerceIn(64 * 1024, 16 * 1024 * 1024))
             val audioInfo = MediaCodec.BufferInfo()
             var framesRendered = 0
+            var lastRenderedOutputUs = -1L
+            var overlayKey: String? = null
+            var overlayBitmap: Bitmap? = null
             var lastReported = -1f
             val progressSpanUs = (durationUs - baseUs).coerceAtLeast(1)
 
@@ -396,11 +559,13 @@ object Transcode {
             }
 
             /**
-             * Sample-copy audio with rebased PTS up to [upToRebasedUs]
+             * Sample-copy audio with output PTS up to [upToOutputUs]
              * (the latest rendered video PTS), keeping the muxed file
-             * roughly interleaved. Long.MAX_VALUE flushes to end of stream.
+             * roughly interleaved. Long.MAX_VALUE flushes to end of
+             * stream. With a [timeMap], samples inside ripple-deleted
+             * ranges are dropped and survivors rebased back-to-back.
              */
-            fun pumpAudio(upToRebasedUs: Long) {
+            fun pumpAudio(upToOutputUs: Long) {
                 if (!muxerStarted || audioEx == null || audioDone) return
                 while (true) {
                     if (cancelled(isCancelled)) throw TranscodeCancelledException()
@@ -410,27 +575,63 @@ object Transcode {
                         return
                     }
                     val rebasedUs = (sampleUs - baseUs).coerceAtLeast(0)
-                    if (rebasedUs > upToRebasedUs) return
+                    val outputUs = if (timeMap == null) rebasedUs
+                        else timeMap.mapMs(rebasedUs / 1000)?.times(1000)
+                    if (outputUs != null && outputUs > upToOutputUs) return
                     val muxTrack = audioMuxTracks[audioEx.sampleTrackIndex]
-                    if (muxTrack != null) {
+                    if (muxTrack != null && outputUs != null) {
                         audioBuffer.clear()
                         val size = audioEx.readSampleData(audioBuffer, 0)
-                        if (size > 0 && rebasedUs > (lastAudioWrittenUs[muxTrack] ?: -1L)) {
+                        if (size > 0 && outputUs > (lastAudioWrittenUs[muxTrack] ?: -1L)) {
                             audioInfo.offset = 0
                             audioInfo.size = size
-                            audioInfo.presentationTimeUs = rebasedUs
+                            audioInfo.presentationTimeUs = outputUs
                             audioInfo.flags = if (
                                 audioEx.sampleFlags and
                                     MediaExtractor.SAMPLE_FLAG_SYNC != 0
                             ) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
                             muxerLocal.writeSampleData(muxTrack, audioBuffer, audioInfo)
-                            lastAudioWrittenUs[muxTrack] = rebasedUs
+                            lastAudioWrittenUs[muxTrack] = outputUs
                         }
                     }
                     if (!audioEx.advance()) {
                         audioDone = true
                         return
                     }
+                }
+            }
+
+            /**
+             * Burned-in overlay bitmap for a source time, re-rendered
+             * only when the visible caption/text state changes. Null
+             * when nothing is visible (GL overlay pass skipped). A
+             * rendering failure disables overlays for that frame rather
+             * than failing the export.
+             */
+            fun overlayFor(sourceMs: Long): Bitmap? {
+                if (!captionStyle.enabled && texts.isEmpty()) return null
+                return try {
+                    val captionText = if (captionStyle.enabled) {
+                        OverlayRenderer.activeCaption(captionSegments, sourceMs)
+                    } else null
+                    val active = OverlayRenderer.activeTexts(texts, sourceMs)
+                    val key = OverlayRenderer.cacheKey(
+                        outW, outH, captionText, captionStyle, active)
+                    if (key == overlayKey) {
+                        overlayBitmap
+                    } else {
+                        val previous = overlayBitmap
+                        overlayBitmap = OverlayRenderer.render(
+                            outW, outH, captionText, captionStyle, active)
+                        overlayKey = key
+                        // The GL texture holds its own copy of the old
+                        // bitmap; safe to recycle after replacement.
+                        if (previous !== overlayBitmap) previous?.recycle()
+                        overlayBitmap
+                    }
+                } catch (t: Throwable) {
+                    CrashLog.logError("Transcode.overlay", t)
+                    null
                 }
             }
 
@@ -498,10 +699,31 @@ object Transcode {
                                     texCoordsForViewport(viewport, rotation),
                                 )
                             }
-                            glLocal.drawFrame(presentationTimeNs = rebasedUs * 1000)
-                            framesRendered++
-                            drainEncoder(0)
-                            pumpAudio(rebasedUs)
+                            // Ripple delete/trim: frames in cut ranges
+                            // are decoded (keeps the decoder chain
+                            // valid) but not rendered; survivors get
+                            // back-to-back output timestamps.
+                            val sourceMs = rebasedUs / 1000
+                            val outputUs = if (timeMap == null) rebasedUs
+                                else timeMap.mapMs(sourceMs)?.times(1000)
+                            val minFrameIntervalUs = if (fpsCap > 0) {
+                                1_000_000L / fpsCap
+                            } else 0L
+                            val tooSoon = minFrameIntervalUs > 0 &&
+                                lastRenderedOutputUs >= 0 &&
+                                outputUs != null &&
+                                outputUs - lastRenderedOutputUs <
+                                    minFrameIntervalUs * 9 / 10
+                            if (outputUs != null && !tooSoon) {
+                                glLocal.drawFrame(
+                                    presentationTimeNs = outputUs * 1000,
+                                    overlay = overlayFor(sourceMs),
+                                )
+                                framesRendered++
+                                lastRenderedOutputUs = outputUs
+                                drainEncoder(0)
+                                pumpAudio(outputUs)
+                            }
                             if (durationUs > 0) {
                                 val progress =
                                     (rebasedUs.toFloat() / progressSpanUs)
@@ -534,7 +756,7 @@ object Transcode {
             muxerLocal.stop()
             muxerStarted = false
 
-            publish(context, pending)
+            if (outputFile == null) publish(context, pending)
             completed = true
             reportProgress(onProgress, 1f)
             Result.success(pending)
@@ -564,7 +786,11 @@ object Transcode {
             try { pfd?.close() } catch (_: Throwable) {}
             try { videoExtractor?.release() } catch (_: Throwable) {}
             try { audioExtractor?.release() } catch (_: Throwable) {}
-            if (!completed) pendingUri?.let { deleteQuietly(context, it) }
+            if (!completed) {
+                pendingUri?.let { deleteQuietly(context, it) }
+                // A failed temp render must not linger in cache.
+                try { outputFile?.delete() } catch (_: Throwable) {}
+            }
         }
     }
 
@@ -1077,12 +1303,17 @@ private class GlCropRenderer(
     private val srcW: Int,
     private val srcH: Int,
     texCoords: FloatArray,
+    private val filter: FilterPreset = FilterPreset.NONE,
 ) {
     private var eglDisplay: EGLDisplay? = null
     private var eglContext: EGLContext? = null
     private var eglSurface: EGLSurface? = null
     private var program = 0
+    private var overlayProgram = 0
     private var textureId = 0
+    private var overlayTextureId = 0
+    /** Bitmap currently uploaded to [overlayTextureId] (identity check). */
+    private var uploadedOverlay: Bitmap? = null
     private var surfaceTexture: SurfaceTexture? = null
     private var callbackThread: HandlerThread? = null
 
@@ -1094,6 +1325,10 @@ private class GlCropRenderer(
     @Volatile private var frameAvailable = false
 
     private val quadCoords: FloatBuffer = floatBuffer(QUAD)
+    // Bitmap rows are top-first, so v=1 is the bitmap's bottom edge:
+    // bottom-left vertex samples (0,1), top-left samples (0,0).
+    private val overlayTexCoords: FloatBuffer = floatBuffer(
+        floatArrayOf(0f, 1f, 1f, 1f, 0f, 0f, 1f, 0f))
     private val texCoordBuffer: FloatBuffer = floatBuffer(texCoords)
 
     /** Create EGL context/surface, program, texture and decoder surface. */
@@ -1120,8 +1355,11 @@ private class GlCropRenderer(
             "eglMakeCurrent failed."
         }
 
-        program = buildProgram()
+        program = buildProgram(VERTEX_SHADER, FRAGMENT_SHADER)
+        overlayProgram = buildProgram(OVERLAY_VERTEX_SHADER,
+            OVERLAY_FRAGMENT_SHADER)
         textureId = createExternalTexture()
+        overlayTextureId = createOverlayTexture()
         val thread = HandlerThread("leklaro-transcode-frames").apply { start() }
         callbackThread = thread
         val st = SurfaceTexture(textureId).apply {
@@ -1187,7 +1425,7 @@ private class GlCropRenderer(
      * with [presentationTimeNs] (the encoder turns this into the output
      * PTS) and swap it into the encoder.
      */
-    fun drawFrame(presentationTimeNs: Long) {
+    fun drawFrame(presentationTimeNs: Long, overlay: Bitmap? = null) {
         val display = eglDisplay ?: throw IllegalStateException("GL not prepared.")
         val surface = eglSurface ?: throw IllegalStateException("GL not prepared.")
         val st = surfaceTexture ?: throw IllegalStateException("GL not prepared.")
@@ -1206,6 +1444,21 @@ private class GlCropRenderer(
         GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "uTexture"), 0)
         GLES20.glUniformMatrix4fv(
             GLES20.glGetUniformLocation(program, "uTexMatrix"), 1, false, transform, 0)
+        GLES20.glUniform1f(
+            GLES20.glGetUniformLocation(program, "uBrightness"),
+            filter.brightness)
+        GLES20.glUniform1f(
+            GLES20.glGetUniformLocation(program, "uContrast"),
+            filter.contrast)
+        GLES20.glUniform1f(
+            GLES20.glGetUniformLocation(program, "uSaturation"),
+            filter.saturation)
+        GLES20.glUniform1f(
+            GLES20.glGetUniformLocation(program, "uTemperature"),
+            filter.temperature)
+        GLES20.glUniform1f(
+            GLES20.glGetUniformLocation(program, "uGrayscale"),
+            filter.grayscale)
         GLES20.glEnableVertexAttribArray(posLoc)
         GLES20.glVertexAttribPointer(posLoc, 2, GLES20.GL_FLOAT, false, 0, quadCoords)
         GLES20.glEnableVertexAttribArray(texLoc)
@@ -1214,6 +1467,36 @@ private class GlCropRenderer(
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         GLES20.glDisableVertexAttribArray(posLoc)
         GLES20.glDisableVertexAttribArray(texLoc)
+
+        // Burned-in captions/text: alpha-blended full-frame bitmap quad
+        // over the filtered video. The texture re-uploads only when the
+        // overlay bitmap instance changes (caption/text state changed).
+        if (overlay != null && !overlay.isRecycled) {
+            GLES20.glEnable(GLES20.GL_BLEND)
+            GLES20.glBlendFunc(
+                GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+            GLES20.glUseProgram(overlayProgram)
+            val oPosLoc = GLES20.glGetAttribLocation(overlayProgram, "aPosition")
+            val oTexLoc = GLES20.glGetAttribLocation(overlayProgram, "aTexCoord")
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, overlayTextureId)
+            if (uploadedOverlay !== overlay) {
+                GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, overlay, 0)
+                uploadedOverlay = overlay
+            }
+            GLES20.glUniform1i(
+                GLES20.glGetUniformLocation(overlayProgram, "uTexture"), 0)
+            GLES20.glEnableVertexAttribArray(oPosLoc)
+            GLES20.glVertexAttribPointer(
+                oPosLoc, 2, GLES20.GL_FLOAT, false, 0, quadCoords)
+            GLES20.glEnableVertexAttribArray(oTexLoc)
+            GLES20.glVertexAttribPointer(
+                oTexLoc, 2, GLES20.GL_FLOAT, false, 0, overlayTexCoords)
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+            GLES20.glDisableVertexAttribArray(oPosLoc)
+            GLES20.glDisableVertexAttribArray(oTexLoc)
+            GLES20.glDisable(GLES20.GL_BLEND)
+        }
 
         EGLExt.eglPresentationTimeANDROID(display, surface, presentationTimeNs)
         check(EGL14.eglSwapBuffers(display, surface)) {
@@ -1288,7 +1571,27 @@ private class GlCropRenderer(
         return ids[0]
     }
 
-    private fun buildProgram(): Int {
+    private fun createOverlayTexture(): Int {
+        val ids = IntArray(1)
+        GLES20.glGenTextures(1, ids, 0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, ids[0])
+        GLES20.glTexParameteri(
+            GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER,
+            GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(
+            GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER,
+            GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(
+            GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S,
+            GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(
+            GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T,
+            GLES20.GL_CLAMP_TO_EDGE)
+        return ids[0]
+    }
+
+    private fun buildProgram(vertexSource: String,
+                             fragmentSource: String): Int {
         fun shader(type: Int, source: String): Int {
             val id = GLES20.glCreateShader(type)
             GLES20.glShaderSource(id, source)
@@ -1299,8 +1602,8 @@ private class GlCropRenderer(
             return id
         }
         val id = GLES20.glCreateProgram()
-        GLES20.glAttachShader(id, shader(GLES20.GL_VERTEX_SHADER, VERTEX_SHADER))
-        GLES20.glAttachShader(id, shader(GLES20.GL_FRAGMENT_SHADER, FRAGMENT_SHADER))
+        GLES20.glAttachShader(id, shader(GLES20.GL_VERTEX_SHADER, vertexSource))
+        GLES20.glAttachShader(id, shader(GLES20.GL_FRAGMENT_SHADER, fragmentSource))
         GLES20.glLinkProgram(id)
         val status = IntArray(1)
         GLES20.glGetProgramiv(id, GLES20.GL_LINK_STATUS, status, 0)
@@ -1330,6 +1633,37 @@ private class GlCropRenderer(
             precision mediump float;
             varying vec2 vTexCoord;
             uniform samplerExternalOES uTexture;
+            uniform float uBrightness;
+            uniform float uContrast;
+            uniform float uSaturation;
+            uniform float uTemperature;
+            uniform float uGrayscale;
+            void main() {
+                vec4 c = texture2D(uTexture, vTexCoord);
+                c.rgb += uBrightness;
+                c.rgb = (c.rgb - 0.5) * uContrast + 0.5;
+                float luma = dot(c.rgb, vec3(0.299, 0.587, 0.114));
+                c.rgb = mix(vec3(luma), c.rgb, uSaturation);
+                float grey = dot(c.rgb, vec3(0.299, 0.587, 0.114));
+                c.rgb = mix(c.rgb, vec3(grey), uGrayscale);
+                c.r += uTemperature * 0.15;
+                c.b -= uTemperature * 0.15;
+                gl_FragColor = vec4(clamp(c.rgb, 0.0, 1.0), c.a);
+            }
+        """
+        private const val OVERLAY_VERTEX_SHADER = """
+            attribute vec4 aPosition;
+            attribute vec2 aTexCoord;
+            varying vec2 vTexCoord;
+            void main() {
+                gl_Position = aPosition;
+                vTexCoord = aTexCoord;
+            }
+        """
+        private const val OVERLAY_FRAGMENT_SHADER = """
+            precision mediump float;
+            varying vec2 vTexCoord;
+            uniform sampler2D uTexture;
             void main() {
                 gl_FragColor = texture2D(uTexture, vTexCoord);
             }

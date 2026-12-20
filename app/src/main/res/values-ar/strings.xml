@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Launcher/widget labels only; in-app core strings live in core/Strings.kt. -->
+<resources>
+    <string name="app_name">Leklaro Recorder</string>
+    <string name="tile_label">تسجيل الشاشة</string>
+    <string name="shortcut_record">تسجيل</string>
+    <string name="shortcut_record_long">بدء التسجيل (يُفتح حوار الموافقة)</string>
+    <string name="shortcut_library">المكتبة</string>
+    <string name="shortcut_library_long">فتح مكتبة التسجيلات</string>
+    <string name="shortcut_screenshot">لقطة شاشة</string>
+    <string name="shortcut_screenshot_long">لقطة شاشة (أثناء التسجيل)</string>
+    <string name="widget_desc">افتح Leklaro Recorder للتسجيل أو تصفح المكتبة</string>
+</resources>

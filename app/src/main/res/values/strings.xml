@@ -5,4 +5,11 @@
     <string name="notification_channel_desc">Shown while a recording is in progress, with Pause and Stop actions.</string>
     <string name="touch_indicator_label">Leklaro touch indicator</string>
     <string name="touch_indicator_description">Draws a ripple where you tap, only while Leklaro Recorder is recording, so viewers can follow your touches. Android requires window-content access to report where a tap landed; this service uses only the tapped element\'s position to draw the ripple. It never reads text or what you type, and does nothing when you are not recording. While recording it saves each tap\'s time and position in app-private storage so the editor can auto-zoom to your taps; that data never leaves the device.</string>
+    <string name="shortcut_record">Record</string>
+    <string name="shortcut_record_long">Start recording (consent dialog opens)</string>
+    <string name="shortcut_library">Library</string>
+    <string name="shortcut_library_long">Open recording library</string>
+    <string name="shortcut_screenshot">Screenshot</string>
+    <string name="shortcut_screenshot_long">Screenshot (while recording)</string>
+    <string name="widget_desc">Open Leklaro Recorder to record or browse your library</string>
 </resources>

@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Launcher shortcuts. Record/Library open the app on that tab (Record
+     also starts the consent flow); Screenshot only works while a recording
+     is running — otherwise the app opens and explains. -->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="record"
+        android:enabled="true"
+        android:icon="@drawable/ic_tile_record"
+        android:shortcutShortLabel="@string/shortcut_record"
+        android:shortcutLongLabel="@string/shortcut_record_long">
+        <intent
+            android:action="com.bisto.screenrecorder.action.RECORD"
+            android:targetPackage="com.bisto.screenrecorder"
+            android:targetClass="com.bisto.screenrecorder.MainActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="library"
+        android:enabled="true"
+        android:icon="@drawable/ic_tile_record"
+        android:shortcutShortLabel="@string/shortcut_library"
+        android:shortcutLongLabel="@string/shortcut_library_long">
+        <intent
+            android:action="com.bisto.screenrecorder.action.LIBRARY"
+            android:targetPackage="com.bisto.screenrecorder"
+            android:targetClass="com.bisto.screenrecorder.MainActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="screenshot"
+        android:enabled="true"
+        android:icon="@drawable/ic_tile_record"
+        android:shortcutShortLabel="@string/shortcut_screenshot"
+        android:shortcutLongLabel="@string/shortcut_screenshot_long">
+        <intent
+            android:action="com.bisto.screenrecorder.action.SCREENSHOT"
+            android:targetPackage="com.bisto.screenrecorder"
+            android:targetClass="com.bisto.screenrecorder.MainActivity" />
+    </shortcut>
+</shortcuts>

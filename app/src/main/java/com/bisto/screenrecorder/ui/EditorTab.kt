@@ -1,8 +1,25 @@
 package com.bisto.screenrecorder.ui
 
+import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
+import android.provider.OpenableColumns
 import android.widget.VideoView
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -36,6 +53,12 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -55,9 +78,22 @@ import com.bisto.screenrecorder.core.TapEvent
 import com.bisto.screenrecorder.core.TapEventStore
 import com.bisto.screenrecorder.core.TranscriptCodec
 import com.bisto.screenrecorder.core.TranscriptSegment
+import com.bisto.screenrecorder.editor.AudioWaveform
 import com.bisto.screenrecorder.editor.AutoZoom
+import com.bisto.screenrecorder.editor.CaptionSize
+import com.bisto.screenrecorder.editor.CaptionStyle
 import com.bisto.screenrecorder.editor.CropAspect
+import com.bisto.screenrecorder.editor.DraftStore
+import com.bisto.screenrecorder.editor.EditOps
+import com.bisto.screenrecorder.editor.EditSession
+import com.bisto.screenrecorder.editor.ExportPreset
+import com.bisto.screenrecorder.editor.ExportPresets
+import com.bisto.screenrecorder.editor.FilterPreset
+import com.bisto.screenrecorder.editor.TextOverlay
+import com.bisto.screenrecorder.editor.TimelineThumb
+import com.bisto.screenrecorder.editor.TimelineThumbnails
 import com.bisto.screenrecorder.editor.Transcode
+import com.bisto.screenrecorder.editor.UndoStack
 import com.bisto.screenrecorder.editor.ZoomKeyframe
 import com.bisto.screenrecorder.editor.ZoomKeyframeSource
 import com.bisto.screenrecorder.editor.VideoEditor
@@ -76,7 +112,7 @@ import kotlinx.coroutines.withContext
  * report progress/results back on the main thread. The original recording
  * is never modified — every action writes a new copy.
  */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun EditorTab(
     item: RecordingItem,
@@ -126,6 +162,67 @@ fun EditorTab(
     var newTag by remember(item.uri) { mutableStateOf("") }
     var mergeWith by remember(item.uri) { mutableStateOf<RecordingItem?>(null) }
 
+    // ---- 1.5.0 editor efficiency: session, undo, timeline, draft ----
+    val undoStack = remember(item.uri) { UndoStack(EditSession()) }
+    var session by remember(item.uri) { mutableStateOf(EditSession()) }
+    var draftLoaded by remember(item.uri) { mutableStateOf(false) }
+    var thumbs by remember(item.uri) {
+        mutableStateOf<List<TimelineThumb>>(emptyList())
+    }
+    var thumbBitmaps by remember(item.uri) {
+        mutableStateOf<Map<Long, Bitmap>>(emptyMap())
+    }
+    var waveform by remember(item.uri) { mutableStateOf<FloatArray?>(null) }
+    var waveformLoaded by remember(item.uri) { mutableStateOf(false) }
+    var timelineStarted by remember(item.uri) { mutableStateOf(false) }
+    var timelineCancelled by remember(item.uri) { mutableStateOf(false) }
+    var lastScrubSeekAt by remember { mutableLongStateOf(0L) }
+    // Text overlay composer.
+    var overlayText by remember(item.uri) { mutableStateOf("") }
+    var overlayY by remember(item.uri) { mutableFloatStateOf(0.15f) }
+    var overlayDurationMs by remember(item.uri) { mutableLongStateOf(3_000L) }
+    var editingOverlayId by remember(item.uri) { mutableStateOf<Long?>(null) }
+    // Music volume slider locals (committed to the session on release).
+    var musicVolLocal by remember(item.uri) { mutableFloatStateOf(0.5f) }
+    var originalVolLocal by remember(item.uri) { mutableFloatStateOf(1f) }
+    // Batch export queue selection.
+    var batchSelection by remember(item.uri) {
+        mutableStateOf(setOf(ExportPreset.WHATSAPP, ExportPreset.SHORTS))
+    }
+
+    fun applyEdit(next: EditSession) {
+        session = undoStack.push(next)
+    }
+
+    // Music / voiceover picker (SAF). Persistable read permission so the
+    // autosaved draft can still open the file in a later session.
+    val pickMusic = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        try {
+            context.contentResolver.takePersistableUriPermission(
+                uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        } catch (_: Throwable) {
+            // Some providers do not offer persistable grants; the URI
+            // still works for this session's export.
+        }
+        var name = "audio"
+        try {
+            context.contentResolver.query(
+                uri, arrayOf(OpenableColumns.DISPLAY_NAME),
+                null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    name = cursor.getString(0) ?: name
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        applyEdit(EditOps.setMusic(undoStack.current, uri.toString(), name))
+        status = "Music/voiceover: $name (mixed on export)."
+        statusIsError = false
+    }
+
     // Probe duration if MediaStore did not provide one, and load bookmarks.
     LaunchedEffect(item.uri) {
         prepared = false
@@ -143,6 +240,15 @@ fun EditorTab(
         tapEvents = withContext(Dispatchers.IO) {
             TapEventStore.loadForRecording(context, item.name, item.dateAddedSec)
         }
+        val draft = withContext(Dispatchers.IO) {
+            DraftStore.load(context, item.name)
+        }
+        if (draft != null && draft != EditSession()) {
+            session = undoStack.reset(draft)
+            status = "Restored autosaved edit draft."
+            statusIsError = false
+        }
+        draftLoaded = true
         mergeCandidates = withContext(Dispatchers.IO) {
             try {
                 RecordingsRepository(context).listRecordings()
@@ -159,6 +265,71 @@ fun EditorTab(
             trimRange = 0f..(durationMs / 1000f)
             trimInitialized = true
         }
+    }
+
+    // Timeline thumbnails + waveform: extracted once (cached in
+    // cacheDir), filled in progressively as each thumb lands.
+    LaunchedEffect(durationMs) {
+        if (durationMs <= 0 || timelineStarted) return@LaunchedEffect
+        timelineStarted = true
+        val duration = durationMs
+        launch(Dispatchers.IO) {
+            TimelineThumbnails.load(
+                context, item.uri, item.name, duration,
+                isCancelled = { timelineCancelled },
+            ) { thumb ->
+                val bitmap = TimelineThumbnails.decode(thumb.file)
+                scope.launch(Dispatchers.Main) {
+                    thumbs = (thumbs.filter { it.timeMs != thumb.timeMs } +
+                        thumb).sortedBy { it.timeMs }
+                    if (bitmap != null) {
+                        thumbBitmaps = thumbBitmaps + (thumb.timeMs to bitmap)
+                    }
+                }
+            }
+        }
+        launch(Dispatchers.IO) {
+            val peaks = AudioWaveform.peaks(
+                context, item.uri, item.name, duration,
+                isCancelled = { timelineCancelled })
+            scope.launch(Dispatchers.Main) {
+                waveform = peaks
+                waveformLoaded = true
+            }
+        }
+    }
+
+    // Draft autosave: debounced, only after the initial draft load so
+    // opening the editor can never wipe a saved draft with the empty
+    // starting session.
+    LaunchedEffect(session, draftLoaded) {
+        if (!draftLoaded) return@LaunchedEffect
+        delay(800)
+        withContext(Dispatchers.IO) {
+            if (session == EditSession()) {
+                DraftStore.clear(context, item.name)
+            } else {
+                DraftStore.save(context, item.name, session)
+            }
+        }
+    }
+
+    // Keep the trim slider and volume sliders in sync with the session
+    // (undo/redo/draft restore move them; dragging commits on release).
+    LaunchedEffect(session.trimStartMs, session.trimEndMs, durationMs) {
+        if (durationMs > 0) {
+            val window = session.trimWindow(durationMs)
+            trimRange = (window.first / 1000f)..(window.last / 1000f)
+            trimInitialized = true
+        }
+    }
+    LaunchedEffect(session.musicVolume, session.originalVolume) {
+        musicVolLocal = session.musicVolume
+        originalVolLocal = session.originalVolume
+    }
+
+    DisposableEffect(item.uri) {
+        onDispose { timelineCancelled = true }
     }
 
     // Poll playback position while playing (VideoView has no position flow).
@@ -322,13 +493,59 @@ fun EditorTab(
                 "${Format.duration(positionMs)} / ${Format.duration(durationMs)}",
                 color = LeklaroColors.Muted,
             )
+            OutlinedButton(
+                enabled = prepared,
+                onClick = { seekTo(positionMs - 5_000) },
+            ) { Text("-5s") }
+            OutlinedButton(
+                enabled = prepared,
+                onClick = { seekTo(positionMs + 5_000) },
+            ) { Text("+5s") }
         }
 
+        // Fast scrub: seek live while dragging (throttled so the player
+        // is not flooded), with the nearest timeline thumbnail and the
+        // preview time shown above the slider.
+        if (scrubbing) {
+            val nearest = thumbs.minByOrNull {
+                kotlin.math.abs(it.timeMs - positionMs)
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                nearest?.let { thumb ->
+                    thumbBitmaps[thumb.timeMs]?.let { bitmap ->
+                        Image(
+                            bitmap = bitmap.asImageBitmap(),
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.size(width = 96.dp, height = 54.dp)
+                                .border(1.dp, LeklaroColors.Cyan),
+                        )
+                    }
+                }
+                Text(
+                    Format.duration(positionMs),
+                    fontWeight = FontWeight.Bold,
+                    color = LeklaroColors.Cyan,
+                )
+            }
+        }
         Slider(
             value = positionMs.toFloat(),
             onValueChange = { value ->
                 scrubbing = true
                 positionMs = value.toLong()
+                val now = System.currentTimeMillis()
+                if (now - lastScrubSeekAt >= 90) {
+                    lastScrubSeekAt = now
+                    try {
+                        videoView?.seekTo(value.toInt())
+                    } catch (_: Throwable) {
+                        // Preview seek is best-effort while scrubbing.
+                    }
+                }
             },
             onValueChangeFinished = {
                 scrubbing = false
@@ -338,6 +555,250 @@ fun EditorTab(
             enabled = prepared && durationMs > 0,
             modifier = Modifier.fillMaxWidth(),
         )
+
+
+        // ---- 1.5.0 timeline: thumbnails, waveform, split/ripple, undo ----
+        Card(
+            colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Timeline", fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp, modifier = Modifier.weight(1f))
+                    OutlinedButton(
+                        enabled = undoStack.canUndo,
+                        onClick = { session = undoStack.undo() },
+                    ) { Text("↩ Undo") }
+                    OutlinedButton(
+                        enabled = undoStack.canRedo,
+                        onClick = { session = undoStack.redo() },
+                    ) { Text("↪ Redo") }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        enabled = durationMs > 0,
+                        onClick = {
+                            val next = EditOps.addSplit(
+                                session, positionMs, durationMs)
+                            if (next == session) {
+                                status = "Too close to an edge or another " +
+                                    "split to split here."
+                                statusIsError = false
+                            } else {
+                                applyEdit(next)
+                                status = "Split at " +
+                                    Format.duration(positionMs) + "."
+                                statusIsError = false
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) { Text("✂ Split at playhead") }
+                    OutlinedButton(
+                        enabled = durationMs > 0,
+                        onClick = {
+                            val next = EditOps.rippleDeleteSegmentAt(
+                                session, positionMs, durationMs)
+                            if (next == session) {
+                                status = "Nothing to ripple-delete here " +
+                                    "(split first; the last segment stays)."
+                                statusIsError = false
+                            } else {
+                                applyEdit(next)
+                                status = "Segment ripple-deleted; the rest " +
+                                    "joins up on export."
+                                statusIsError = false
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) { Text("Ripple-delete segment") }
+                }
+
+                if (thumbs.isEmpty()) {
+                    Text(
+                        if (durationMs > 0) "Extracting timeline thumbnails…"
+                        else "Timeline appears once the duration is known.",
+                        color = LeklaroColors.Muted, fontSize = 13.sp)
+                } else {
+                    val nearestThumb = thumbs.minByOrNull {
+                        kotlin.math.abs(it.timeMs - positionMs)
+                    }
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        items(thumbs, key = { it.timeMs }) { thumb ->
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                Box(
+                                    Modifier.size(width = 64.dp, height = 40.dp)
+                                        .background(LeklaroColors.Panel2)
+                                        .border(
+                                            if (thumb == nearestThumb) 2.dp
+                                            else 1.dp,
+                                            if (thumb == nearestThumb)
+                                                LeklaroColors.Cyan
+                                            else LeklaroColors.Border)
+                                        .clickable { seekTo(thumb.timeMs) },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    val bitmap = thumbBitmaps[thumb.timeMs]
+                                    if (bitmap != null) {
+                                        Image(
+                                            bitmap = bitmap.asImageBitmap(),
+                                            contentDescription = null,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier.fillMaxSize(),
+                                        )
+                                    } else {
+                                        Text("…", color = LeklaroColors.Muted)
+                                    }
+                                }
+                                Text(Format.duration(thumb.timeMs),
+                                    color = LeklaroColors.Muted, fontSize = 10.sp)
+                            }
+                        }
+                    }
+                }
+
+                val peaks = waveform
+                if (peaks != null && durationMs > 0) {
+                    val segmentsNow = session.segments(durationMs)
+                    Canvas(
+                        Modifier.fillMaxWidth().height(56.dp)
+                            .background(LeklaroColors.Panel2)
+                            .pointerInput(durationMs) {
+                                detectTapGestures { offset ->
+                                    val fraction = (offset.x / size.width)
+                                        .coerceIn(0f, 1f)
+                                    seekTo((fraction * durationMs).toLong())
+                                }
+                            }
+                            .pointerInput(durationMs) {
+                                detectHorizontalDragGestures { change, _ ->
+                                    val fraction = (change.position.x / size.width)
+                                        .coerceIn(0f, 1f)
+                                    scrubbing = true
+                                    positionMs = (fraction * durationMs).toLong()
+                                    seekTo(positionMs)
+                                    scrubbing = false
+                                }
+                            },
+                    ) {
+                        val barWidth = size.width / peaks.size
+                        peaks.forEachIndexed { index, peak ->
+                            val barHeight = (peak * size.height)
+                                .coerceAtLeast(2f)
+                            val centreMs = (index + 0.5f) / peaks.size *
+                                durationMs
+                            val deleted = segmentsNow.any {
+                                it.deleted && centreMs >= it.startMs &&
+                                    centreMs < it.endMs
+                            }
+                            drawRect(
+                                color = when {
+                                    deleted -> LeklaroColors.RecordRed
+                                    centreMs <= positionMs -> LeklaroColors.Cyan
+                                    else -> LeklaroColors.Muted
+                                },
+                                topLeft = Offset(
+                                    index * barWidth,
+                                    (size.height - barHeight) / 2f),
+                                size = Size(
+                                    (barWidth - 1f).coerceAtLeast(1f),
+                                    barHeight),
+                            )
+                        }
+                        for (split in session.splitPointsMs) {
+                            val x = split.toFloat() / durationMs * size.width
+                            drawLine(
+                                color = LeklaroColors.Warning,
+                                start = Offset(x, 0f),
+                                end = Offset(x, size.height),
+                                strokeWidth = 2f,
+                            )
+                        }
+                        val playheadX = positionMs.toFloat() / durationMs *
+                            size.width
+                        drawLine(
+                            color = Color.White,
+                            start = Offset(playheadX, 0f),
+                            end = Offset(playheadX, size.height),
+                            strokeWidth = 2f,
+                        )
+                    }
+                    Text("Tap or drag the waveform to seek. Red = " +
+                        "ripple-deleted, yellow = split points.",
+                        color = LeklaroColors.Muted, fontSize = 12.sp)
+                } else {
+                    Text(
+                        if (waveformLoaded) "No audio waveform for this recording."
+                        else "Decoding audio waveform…",
+                        color = LeklaroColors.Muted, fontSize = 13.sp)
+                }
+
+                if (durationMs > 0) {
+                    val segmentsNow = session.segments(durationMs)
+                    Text("Segments (${segmentsNow.size})",
+                        fontWeight = FontWeight.SemiBold)
+                    for ((index, segment) in segmentsNow.withIndex()) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            TextButton(
+                                onClick = { seekTo(segment.startMs) },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(
+                                    "${index + 1}. " +
+                                        "${Format.duration(segment.startMs)}–" +
+                                        "${Format.duration(segment.endMs)}" +
+                                        if (segment.deleted) "  (deleted)" else "",
+                                    color = if (segment.deleted)
+                                        LeklaroColors.RecordRed
+                                    else LeklaroColors.Cyan,
+                                )
+                            }
+                            if (segment.deleted) {
+                                TextButton(onClick = {
+                                    applyEdit(EditOps.restoreSegmentAt(
+                                        session, segment.startMs, durationMs))
+                                }) { Text("Restore") }
+                            } else if (segmentsNow.size > 1) {
+                                TextButton(onClick = {
+                                    applyEdit(EditOps.rippleDeleteSegmentAt(
+                                        session, segment.startMs, durationMs))
+                                }) {
+                                    Text("Delete",
+                                        color = LeklaroColors.RecordRed)
+                                }
+                            }
+                        }
+                    }
+                    for (split in session.splitPointsMs) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("✂ ${Format.duration(split)}",
+                                color = LeklaroColors.Warning,
+                                fontSize = 13.sp,
+                                modifier = Modifier.weight(1f))
+                            TextButton(onClick = {
+                                applyEdit(EditOps.removeSplit(session, split))
+                            }) { Text("Remove split") }
+                        }
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Edit draft autosaves for this recording.",
+                        color = LeklaroColors.Muted, fontSize = 12.sp,
+                        modifier = Modifier.weight(1f))
+                    TextButton(onClick = {
+                        session = undoStack.reset(EditSession())
+                        scope.launch(Dispatchers.IO) {
+                            DraftStore.clear(context, item.name)
+                        }
+                        status = "Draft and edits cleared."
+                        statusIsError = false
+                    }) { Text("Clear draft & edits") }
+                }
+            }
+        }
 
         Card(
             colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
@@ -357,6 +818,13 @@ fun EditorTab(
                     RangeSlider(
                         value = trimRange,
                         onValueChange = { trimRange = it },
+                        onValueChangeFinished = {
+                            applyEdit(EditOps.setTrim(
+                                session,
+                                (trimRange.start * 1000).toLong(),
+                                (trimRange.endInclusive * 1000).toLong(),
+                                durationMs))
+                        },
                         valueRange = 0f..(durationMs / 1000f),
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -955,6 +1423,379 @@ fun EditorTab(
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text("🔍 Export auto-zoom copy") }
 
+                if (busy) {
+                    if (progress > 0f) {
+                        LinearProgressIndicator(
+                            progress = { progress },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    } else {
+                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                    }
+                    OutlinedButton(onClick = { exportCancelled = true }) {
+                        Text("Cancel export")
+                    }
+                }
+            }
+        }
+
+
+        // ---- 1.5.0 effects: filter, caption burn-in, text, music ----
+        Card(
+            colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Effects", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+
+                Text("Filter (applied on export)", fontWeight = FontWeight.SemiBold)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for (filter in FilterPreset.entries) {
+                        FilterChip(
+                            selected = session.filter == filter,
+                            onClick = {
+                                applyEdit(EditOps.setFilter(session, filter))
+                            },
+                            label = { Text(filter.label) },
+                        )
+                    }
+                }
+
+                Text("Caption burn-in", fontWeight = FontWeight.SemiBold)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = session.caption.enabled,
+                        onClick = {
+                            applyEdit(EditOps.setCaption(session,
+                                session.caption.copy(
+                                    enabled = !session.caption.enabled)))
+                        },
+                        label = { Text("Burn captions into export") },
+                    )
+                    FilterChip(
+                        selected = !session.caption.atBottom,
+                        onClick = {
+                            applyEdit(EditOps.setCaption(session,
+                                session.caption.copy(
+                                    atBottom = !session.caption.atBottom)))
+                        },
+                        label = { Text(
+                            if (session.caption.atBottom) "Bottom" else "Top") },
+                    )
+                }
+                if (session.caption.enabled && segments.isEmpty()) {
+                    Text("No transcript for this recording yet, so there " +
+                        "are no captions to burn in.",
+                        color = LeklaroColors.Warning, fontSize = 13.sp)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for (size in CaptionSize.entries) {
+                        FilterChip(
+                            selected = session.caption.size == size,
+                            onClick = {
+                                applyEdit(EditOps.setCaption(session,
+                                    session.caption.copy(size = size)))
+                            },
+                            label = { Text("Size ${size.label}") },
+                        )
+                    }
+                }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for ((label, argb) in CaptionStyle.TEXT_COLORS) {
+                        FilterChip(
+                            selected = session.caption.textColorArgb == argb,
+                            onClick = {
+                                applyEdit(EditOps.setCaption(session,
+                                    session.caption.copy(textColorArgb = argb)))
+                            },
+                            label = { Text("Text $label") },
+                        )
+                    }
+                }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for ((label, argb) in CaptionStyle.BACKGROUND_COLORS) {
+                        FilterChip(
+                            selected = session.caption.backgroundArgb == argb,
+                            onClick = {
+                                applyEdit(EditOps.setCaption(session,
+                                    session.caption.copy(backgroundArgb = argb)))
+                            },
+                            label = { Text("Bg $label") },
+                        )
+                    }
+                }
+
+                Text("Text overlay", fontWeight = FontWeight.SemiBold)
+                OutlinedTextField(
+                    value = overlayText,
+                    onValueChange = { overlayText = it },
+                    label = { Text("Overlay text") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for ((label, y) in listOf(
+                        "Top" to 0.15f, "Centre" to 0.5f, "Bottom" to 0.85f)) {
+                        FilterChip(
+                            selected = overlayY == y,
+                            onClick = { overlayY = y },
+                            label = { Text(label) },
+                        )
+                    }
+                    for ((label, dur) in listOf(
+                        "3s" to 3_000L, "5s" to 5_000L, "To end" to 0L)) {
+                        FilterChip(
+                            selected = overlayDurationMs == dur,
+                            onClick = { overlayDurationMs = dur },
+                            label = { Text(label) },
+                        )
+                    }
+                }
+                Button(
+                    enabled = overlayText.isNotBlank(),
+                    onClick = {
+                        val startMs = positionMs
+                        val endMs = if (overlayDurationMs <= 0) 0L
+                            else startMs + overlayDurationMs
+                        val editingId = editingOverlayId
+                        if (editingId != null) {
+                            val existing = session.texts
+                                .firstOrNull { it.id == editingId }
+                            if (existing != null) {
+                                applyEdit(EditOps.updateText(session,
+                                    existing.copy(
+                                        text = overlayText.trim(),
+                                        yNorm = overlayY,
+                                        startMs = startMs, endMs = endMs)))
+                            }
+                            editingOverlayId = null
+                        } else {
+                            applyEdit(EditOps.addText(session, TextOverlay(
+                                id = System.currentTimeMillis(),
+                                text = overlayText.trim(),
+                                xNorm = 0.5f, yNorm = overlayY,
+                                startMs = startMs, endMs = endMs)))
+                        }
+                        overlayText = ""
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(if (editingOverlayId != null)
+                        "Save overlay at ${Format.duration(positionMs)}"
+                    else "Add overlay at ${Format.duration(positionMs)}")
+                }
+                for (overlay in session.texts) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(
+                            onClick = { seekTo(overlay.startMs) },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(
+                                "T ${Format.duration(overlay.startMs)}  " +
+                                    overlay.text,
+                                color = LeklaroColors.Cyan, maxLines = 1)
+                        }
+                        TextButton(onClick = {
+                            editingOverlayId = overlay.id
+                            overlayText = overlay.text
+                            overlayY = overlay.yNorm
+                            seekTo(overlay.startMs)
+                        }) { Text("✎") }
+                        TextButton(onClick = {
+                            applyEdit(EditOps.removeText(session, overlay.id))
+                        }) {
+                            Text("✕", color = LeklaroColors.RecordRed)
+                        }
+                    }
+                }
+
+                Text("Music / voiceover", fontWeight = FontWeight.SemiBold)
+                Text(
+                    if (session.musicUri == null)
+                        "Pick an audio file to mix under/over the original " +
+                            "sound on export. It plays from the start and " +
+                            "is trimmed to the video length."
+                    else "🎵 ${session.musicName}",
+                    color = LeklaroColors.Muted, fontSize = 13.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            try {
+                                pickMusic.launch(arrayOf("audio/*"))
+                            } catch (t: Throwable) {
+                                status = "Could not open audio picker: " +
+                                    (t.message ?: "error")
+                                statusIsError = true
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(if (session.musicUri == null) "Pick audio file"
+                            else "Replace audio file")
+                    }
+                    if (session.musicUri != null) {
+                        OutlinedButton(
+                            onClick = {
+                                applyEdit(EditOps.setMusic(session, null, ""))
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) { Text("Remove") }
+                    }
+                }
+                if (session.musicUri != null) {
+                    Text("Music volume ${(musicVolLocal * 100).toInt()}%",
+                        color = LeklaroColors.Muted, fontSize = 13.sp)
+                    Slider(
+                        value = musicVolLocal,
+                        onValueChange = { musicVolLocal = it },
+                        onValueChangeFinished = {
+                            applyEdit(EditOps.setVolumes(
+                                session, musicVolLocal, originalVolLocal))
+                        },
+                        valueRange = 0f..1.5f,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text("Original volume ${(originalVolLocal * 100).toInt()}%",
+                        color = LeklaroColors.Muted, fontSize = 13.sp)
+                    Slider(
+                        value = originalVolLocal,
+                        onValueChange = { originalVolLocal = it },
+                        onValueChangeFinished = {
+                            applyEdit(EditOps.setVolumes(
+                                session, musicVolLocal, originalVolLocal))
+                        },
+                        valueRange = 0f..1.5f,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        }
+
+        // ---- 1.5.0 export presets + batch queue ----
+        Card(
+            colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Export", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Text("One-tap preset (applies trim, ripple deletions, " +
+                    "filter, captions, text and music):",
+                    color = LeklaroColors.Muted, fontSize = 13.sp)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for (preset in ExportPreset.entries) {
+                        FilterChip(
+                            selected = session.preset == preset,
+                            onClick = {
+                                applyEdit(EditOps.setPreset(session, preset))
+                            },
+                            label = { Text(preset.label) },
+                        )
+                    }
+                }
+                Text(session.preset.description +
+                    if (session.preset == ExportPreset.ORIGINAL &&
+                        !session.hasVisualEffects &&
+                        session.musicUri == null)
+                        " — this export stays lossless."
+                    else " — re-encoded copy, original kept.",
+                    color = LeklaroColors.Muted, fontSize = 12.sp)
+                Button(
+                    enabled = !busy && durationMs > 0,
+                    onClick = {
+                        val preset = session.preset
+                        val plan = ExportPresets.plan(preset, item.name, session)
+                        val exportSession = session
+                        val exportSegments = segments
+                        val exportDuration = durationMs
+                        runExport(
+                            workingMessage = "Exporting ${preset.label}…",
+                            successMessage = "Saved ${plan.outputName} to " +
+                                "Movies/ScreenRecorder.",
+                        ) { onProgress ->
+                            Transcode.exportEdited(
+                                context, item.uri, exportSession,
+                                exportSegments, exportDuration,
+                                plan.outputName, preset,
+                                onProgress,
+                                isCancelled = { exportCancelled })
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Export ${session.preset.label}") }
+
+                Text("Batch export queue", fontWeight = FontWeight.SemiBold)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for (preset in ExportPreset.entries) {
+                        FilterChip(
+                            selected = preset in batchSelection,
+                            onClick = {
+                                batchSelection = if (preset in batchSelection)
+                                    batchSelection - preset
+                                else batchSelection + preset
+                            },
+                            label = { Text(preset.label) },
+                        )
+                    }
+                }
+                OutlinedButton(
+                    enabled = !busy && durationMs > 0 &&
+                        batchSelection.isNotEmpty(),
+                    onClick = {
+                        val queue = ExportPreset.entries
+                            .filter { it in batchSelection }
+                        val exportSession = session
+                        val exportSegments = segments
+                        val exportDuration = durationMs
+                        exportCancelled = false
+                        busy = true
+                        progress = 0f
+                        statusIsError = false
+                        scope.launch {
+                            val results = mutableListOf<String>()
+                            for ((index, preset) in queue.withIndex()) {
+                                if (exportCancelled) {
+                                    results += "${preset.label}: cancelled"
+                                    break
+                                }
+                                status = "Batch ${index + 1}/${queue.size}: " +
+                                    "exporting ${preset.label}…"
+                                val plan = ExportPresets.plan(
+                                    preset, item.name, exportSession)
+                                val result = withContext(Dispatchers.IO) {
+                                    Transcode.exportEdited(
+                                        context, item.uri, exportSession,
+                                        exportSegments, exportDuration,
+                                        plan.outputName, preset,
+                                        onProgress = { fraction ->
+                                            scope.launch(Dispatchers.Main) {
+                                                progress = (index + fraction) /
+                                                    queue.size
+                                            }
+                                        },
+                                        isCancelled = { exportCancelled })
+                                }
+                                results += result.fold(
+                                    onSuccess = {
+                                        "${preset.label}: saved " +
+                                            plan.outputName
+                                    },
+                                    onFailure = { error ->
+                                        "${preset.label}: failed — " +
+                                            (error.message ?: "error")
+                                    },
+                                )
+                            }
+                            busy = false
+                            progress = 0f
+                            status = "Batch done. " + results.joinToString(" · ")
+                            statusIsError = results.any {
+                                it.contains("failed")
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Export queue (${batchSelection.size}) sequentially") }
                 if (busy) {
                     if (progress > 0f) {
                         LinearProgressIndicator(

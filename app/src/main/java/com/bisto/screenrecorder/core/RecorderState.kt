@@ -18,6 +18,7 @@ data class RecorderUiState(
     val lastSavedUri: Uri? = null,
     val lastSavedName: String? = null,
     val touchIndicatorEnabled: Boolean = false,
+    val lastStats: RecordingStats? = null,
 ) {
     val isActive: Boolean
         get() = phase == RecorderPhase.COUNTDOWN ||
@@ -43,6 +44,7 @@ object RecorderState {
         _state.value = RecorderUiState(
             lastSavedUri = _state.value.lastSavedUri,
             lastSavedName = _state.value.lastSavedName,
+            lastStats = _state.value.lastStats,
         )
     }
 }

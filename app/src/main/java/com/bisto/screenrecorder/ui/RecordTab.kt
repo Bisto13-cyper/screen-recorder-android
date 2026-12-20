@@ -9,7 +9,11 @@ import android.media.MediaRecorder
 import android.os.Build
 import android.os.Environment
 import android.os.StatFs
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -32,6 +36,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -42,6 +47,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -58,8 +64,10 @@ import com.bisto.screenrecorder.core.RecorderPhase
 import com.bisto.screenrecorder.core.RecorderUiState
 import com.bisto.screenrecorder.core.RecordingSettings
 import com.bisto.screenrecorder.core.Resolution
+import com.bisto.screenrecorder.core.StrKey
 import kotlin.concurrent.thread
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun RecordTab(
     settings: RecordingSettings,
@@ -72,17 +80,19 @@ fun RecordTab(
 ) {
     val context = LocalContext.current
     val active = recorderState.isActive
+    val spacing = LocalUiSpacing.current
+    val haptic = rememberHaptic()
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+            .padding(spacing.screen.dp),
+        verticalArrangement = Arrangement.spacedBy(spacing.section.dp),
     ) {
         // ---- status / big record button ----
         Card(
-            colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(
@@ -92,7 +102,7 @@ fun RecordTab(
             ) {
                 when (recorderState.phase) {
                     RecorderPhase.COUNTDOWN -> Text(
-                        "Starting in ${recorderState.countdownLeftSec}…",
+                        tr(StrKey.STARTING_IN).format(recorderState.countdownLeftSec),
                         fontSize = 22.sp, fontWeight = FontWeight.Bold,
                     )
                     RecorderPhase.RECORDING, RecorderPhase.PAUSED -> {
@@ -105,35 +115,54 @@ fun RecordTab(
                                 LeklaroColors.Warning else LeklaroColors.RecordRed,
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            OutlinedButton(onClick = onPauseResumeClick) {
-                                Text(
+                            OutlinedButton(onClick = { haptic(); onPauseResumeClick() }) {
+                                Text(tr(
                                     if (recorderState.phase == RecorderPhase.PAUSED)
-                                        "Resume" else "Pause"
-                                )
+                                        StrKey.RESUME else StrKey.PAUSE))
                             }
                             Button(
-                                onClick = onStopClick,
+                                onClick = { haptic(); onStopClick() },
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = LeklaroColors.RecordRed),
-                            ) { Text("■ Stop") }
+                            ) { Text("■ " + tr(StrKey.STOP)) }
                         }
                     }
-                    RecorderPhase.STOPPING -> Text("Saving…", fontSize = 20.sp)
+                    RecorderPhase.STOPPING -> Text(tr(StrKey.SAVING), fontSize = 20.sp)
                     else -> {
-                        Button(
-                            onClick = onRecordClick,
-                            shape = CircleShape,
-                            modifier = Modifier.size(104.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = LeklaroColors.RecordRed),
+                        // Big record button: outer ring + red core.
+                        Box(
+                            Modifier.size(132.dp).clip(CircleShape)
+                                .border(3.dp, LeklaroColors.RecordRed.copy(alpha = 0.45f),
+                                    CircleShape)
+                                .clickable { haptic(); onRecordClick() },
+                            contentAlignment = Alignment.Center,
                         ) {
-                            Text("●\nRecord", fontSize = 17.sp,
-                                fontWeight = FontWeight.Bold, color = androidx.compose.ui.graphics.Color.White)
+                            Box(
+                                Modifier.size(108.dp).clip(CircleShape)
+                                    .background(LeklaroColors.RecordRed),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text("●", fontSize = 30.sp,
+                                        color = androidx.compose.ui.graphics.Color.White)
+                                    Text(tr(StrKey.RECORD), fontSize = 16.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = androidx.compose.ui.graphics.Color.White)
+                                }
+                            }
                         }
                         Text(
-                            "Android will ask for screen-capture consent every session.",
-                            color = LeklaroColors.Muted, fontSize = 13.sp,
+                            tr(StrKey.RECORD_HINT),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 13.sp,
                         )
+                        // At-a-glance summary of what will be recorded.
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            SummaryChip(settings.mode.label)
+                            SummaryChip("${settings.resolution.label} · ${settings.fps}fps")
+                            SummaryChip(settings.audioSource.label)
+                        }
                     }
                 }
                 recorderState.errorMessage?.let { error ->
@@ -141,7 +170,8 @@ fun RecordTab(
                 }
                 recorderState.lastSavedName?.let { name ->
                     if (!active) {
-                        Text("Last saved: $name", color = LeklaroColors.Success,
+                        Text(tr(StrKey.LAST_SAVED).format(name),
+                            color = LeklaroColors.Success,
                             fontSize = 13.sp)
                     }
                 }
@@ -149,7 +179,7 @@ fun RecordTab(
         }
 
         // ---- mode presets ----
-        SectionTitle("Mode")
+        SectionTitle(tr(StrKey.MODE))
         val presets = ModePreset.entries
         for (row in presets.chunked(2)) {
             Row(
@@ -159,18 +189,26 @@ fun RecordTab(
                 for (preset in row) {
                     val selected = settings.mode == preset
                     Card(
-                        onClick = { if (!active) onSettingsChange(settings.applyPreset(preset)) },
+                        onClick = { if (!active) { haptic()
+                            onSettingsChange(settings.applyPreset(preset)) } },
                         modifier = Modifier.weight(1f),
                         colors = CardDefaults.cardColors(
-                            containerColor = if (selected) LeklaroColors.Panel2
-                            else LeklaroColors.Panel),
+                            containerColor = if (selected) MaterialTheme.colorScheme.surfaceVariant
+                            else MaterialTheme.colorScheme.surface),
                         border = if (selected)
-                            androidx.compose.foundation.BorderStroke(1.dp, LeklaroColors.Cyan)
+                            androidx.compose.foundation.BorderStroke(2.dp, MaterialTheme.colorScheme.primary)
                         else null,
                     ) {
                         Column(Modifier.padding(12.dp)) {
+                            Row(Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(modeGlyph(preset), fontSize = 20.sp)
+                                if (selected) Text("✓",
+                                    color = MaterialTheme.colorScheme.primary,
+                                    fontWeight = FontWeight.Bold)
+                            }
                             Text(preset.label, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                            Text(preset.description, color = LeklaroColors.Muted,
+                            Text(preset.description, color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 fontSize = 12.sp)
                         }
                     }
@@ -179,11 +217,33 @@ fun RecordTab(
             }
         }
 
+        // ---- quick toggles ----
+        SectionTitle(tr(StrKey.QUICK_TOGGLES))
+        Card(colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surface),
+            modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(vertical = 4.dp)) {
+                QuickToggle(tr(StrKey.BUBBLE_TOGGLE), "◉", settings.overlayEnabled, !active) {
+                    onSettingsChange(settings.copy(overlayEnabled = it))
+                }
+                QuickToggle(tr(StrKey.FACECAM), "🎥", settings.facecamEnabled, !active) {
+                    onSettingsChange(settings.copy(facecamEnabled = it))
+                }
+                QuickToggle(tr(StrKey.CAPTIONS), "💬", settings.captionsEnabled, !active) {
+                    onSettingsChange(settings.copy(captionsEnabled = it))
+                }
+                QuickToggle(tr(StrKey.TOUCH_INDICATOR), "👆",
+                    settings.touchIndicatorEnabled, !active) {
+                    onSettingsChange(settings.copy(touchIndicatorEnabled = it))
+                }
+            }
+        }
+
         CustomModesSection(settings, onSettingsChange)
 
         // ---- audio source ----
-        SectionTitle("Audio")
-        Card(colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+        SectionTitle(tr(StrKey.AUDIO))
+        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
             modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(vertical = 6.dp)) {
                 for (source in AudioSource.entries) {
@@ -201,7 +261,7 @@ fun RecordTab(
                         )
                         Column(Modifier.padding(vertical = 6.dp)) {
                             Text(source.label, fontWeight = FontWeight.SemiBold)
-                            Text(source.description, color = LeklaroColors.Muted,
+                            Text(source.description, color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 fontSize = 12.sp)
                         }
                     }
@@ -215,12 +275,12 @@ fun RecordTab(
         }
 
         // ---- capture options ----
-        SectionTitle("Capture")
+        SectionTitle(tr(StrKey.CAPTURE))
 
         // Capture scope: entire screen vs single app (Android 14+).
         val singleAppSupported = RecordingSettings.captureScopeSupported(
             CaptureScope.SINGLE_APP, Build.VERSION.SDK_INT)
-        Card(colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
             modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(vertical = 6.dp)) {
                 for (scope in CaptureScope.entries) {
@@ -240,7 +300,7 @@ fun RecordTab(
                         )
                         Column(Modifier.padding(vertical = 6.dp)) {
                             Text(scope.label, fontWeight = FontWeight.SemiBold)
-                            Text(scope.description, color = LeklaroColors.Muted,
+                            Text(scope.description, color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 fontSize = 12.sp)
                             if (scope == CaptureScope.SINGLE_APP &&
                                 !singleAppSupported) {
@@ -258,7 +318,7 @@ fun RecordTab(
         if (settings.captureScope == CaptureScope.SINGLE_APP &&
             singleAppSupported) {
             Card(colors = CardDefaults.cardColors(
-                containerColor = LeklaroColors.Panel2),
+                containerColor = MaterialTheme.colorScheme.surfaceVariant),
                 modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -266,10 +326,10 @@ fun RecordTab(
                         fontWeight = FontWeight.SemiBold)
                     Text("• Android asks which app to record; you can still " +
                         "choose the entire screen there instead.",
-                        color = LeklaroColors.Muted, fontSize = 13.sp)
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
                     Text("• Notifications and other apps stay private — " +
                         "they are not in the video.",
-                        color = LeklaroColors.Muted, fontSize = 13.sp)
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
                     Text("• The floating bubble, drawing, facecam, live " +
                         "captions and watermark are separate windows: they " +
                         "still work as controls, but may NOT appear in a " +
@@ -278,7 +338,7 @@ fun RecordTab(
                     Text("• If the app is hidden or resized, recording " +
                         "continues at the original size; frames may freeze " +
                         "while it is in the background.",
-                        color = LeklaroColors.Muted, fontSize = 13.sp)
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
                 }
             }
         }
@@ -315,7 +375,7 @@ fun RecordTab(
             maxOf(metrics.widthPixels, metrics.heightPixels) < 3840) {
             Text("Your display is ${metrics.widthPixels}×${metrics.heightPixels}, " +
                 "so 4K records at that size — capture is never upscaled.",
-                color = LeklaroColors.Muted, fontSize = 13.sp)
+                color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
         }
         ChipRow(
             label = "Frame rate",
@@ -395,17 +455,17 @@ fun RecordTab(
                 -1L
             }
         }
-        Card(colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
             modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("Output: ${encW}×${encH} • ${settings.fps} fps • " +
                     Format.bitrate(bitrate))
                 Text("Estimated size: ≈ ${Format.bytes(perMinute)} per minute",
-                    color = LeklaroColors.Muted, fontSize = 13.sp)
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
                 Text("Free storage: ${Format.bytes(freeBytes)} • " +
                     "Saves to Movies/ScreenRecorder",
-                    color = LeklaroColors.Muted, fontSize = 13.sp)
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
                 RecordingSettings.highLoadWarning(
                     settings.resolution, settings.fps, encW, encH)?.let { warning ->
                     Text(warning, color = LeklaroColors.Warning, fontSize = 13.sp)
@@ -422,7 +482,7 @@ fun RecordTab(
 
         // ---- permissions explained ----
         SectionTitle("Permissions & privacy")
-        Card(colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
             modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -433,7 +493,7 @@ fun RecordTab(
                 Text("• No internet permission: recordings stay on this device.",
                     color = LeklaroColors.Success)
                 Text("Protected content (DRM apps) appears black, exactly as Android enforces.",
-                    color = LeklaroColors.Muted, fontSize = 13.sp)
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
             }
         }
         Spacer(Modifier.height(8.dp))
@@ -446,8 +506,49 @@ internal fun SectionTitle(text: String) {
         text,
         style = MaterialTheme.typography.titleMedium,
         fontWeight = FontWeight.Bold,
-        color = LeklaroColors.Cyan,
+        color = MaterialTheme.colorScheme.primary,
     )
+}
+
+private fun modeGlyph(preset: ModePreset): String = when (preset) {
+    ModePreset.GAMING -> "🎮"
+    ModePreset.TUTORIAL -> "🎓"
+    ModePreset.PRESENTATION -> "📊"
+    ModePreset.SILENT -> "🔇"
+}
+
+@Composable
+private fun SummaryChip(text: String) {
+    Box(
+        Modifier.clip(CircleShape)
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+    ) {
+        Text(text, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+@Composable
+private fun QuickToggle(
+    label: String,
+    glyph: String,
+    checked: Boolean,
+    enabled: Boolean,
+    onChange: (Boolean) -> Unit,
+) {
+    val haptic = rememberHaptic()
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(glyph, fontSize = 18.sp)
+        Spacer(Modifier.size(12.dp))
+        Text(label, Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
+        Switch(
+            checked = checked, enabled = enabled,
+            onCheckedChange = { haptic(); onChange(it) },
+        )
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -461,7 +562,7 @@ internal fun ChipRow(
     onSelect: (Int) -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text(label, color = LeklaroColors.Muted, fontSize = 13.sp)
+        Text(label, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
         // FlowRow: resolution (5) and fps (5) rows wrap instead of
         // overflowing narrow screens.
         FlowRow(
@@ -490,7 +591,7 @@ private fun CapabilityReasons(
         .filter { (_, verdict) -> verdict?.supported == false }
     for ((label, verdict) in disabled) {
         Text("$label unavailable: ${verdict?.reason}",
-            color = LeklaroColors.Muted, fontSize = 12.sp)
+            color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
     }
 }
 
@@ -543,7 +644,7 @@ private fun MicLevelTest(onRequestMicPermission: () -> Unit) {
         }
     }
 
-    Card(colors = CardDefaults.cardColors(containerColor = LeklaroColors.Panel),
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(
@@ -568,12 +669,12 @@ private fun MicLevelTest(onRequestMicPermission: () -> Unit) {
                 modifier = Modifier.fillMaxWidth().height(10.dp),
                 color = if (level > 0.85f) LeklaroColors.RecordRed
                 else LeklaroColors.Success,
-                trackColor = LeklaroColors.Panel2,
+                trackColor = MaterialTheme.colorScheme.surfaceVariant,
             )
             Text(
                 if (testing) "Speak — the bar should move without hitting red."
                 else "Check your mic level before recording.",
-                color = LeklaroColors.Muted, fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp,
             )
         }
     }

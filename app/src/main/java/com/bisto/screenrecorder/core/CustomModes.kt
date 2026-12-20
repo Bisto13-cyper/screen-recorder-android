@@ -33,6 +33,8 @@ data class CustomMode(
     val internalGain: Float,
     /** CaptureScope enum name; default keeps pre-1.4 modes valid. */
     val captureScope: String = CaptureScope.ENTIRE_SCREEN.name,
+    /** BubbleMode enum name; default keeps pre-1.5 modes valid. */
+    val bubbleMode: String = BubbleMode.AUTO_HIDE.name,
 )
 
 /**
@@ -69,7 +71,8 @@ object CustomModes {
                 append("\"watermarkPosition\":\"").append(escapeJson(m.watermarkPosition)).append("\",")
                 append("\"micGain\":").append(jsonFloat(m.micGain)).append(',')
                 append("\"internalGain\":").append(jsonFloat(m.internalGain)).append(',')
-                append("\"captureScope\":\"").append(escapeJson(m.captureScope)).append("\"")
+                append("\"captureScope\":\"").append(escapeJson(m.captureScope)).append("\",")
+                append("\"bubbleMode\":\"").append(escapeJson(m.bubbleMode)).append("\"")
                 append('}')
             }
         }
@@ -202,6 +205,8 @@ object CustomModes {
             internalGain = floatField("internalGain", 1.0f) ?: return null,
             captureScope = stringField(
                 "captureScope", CaptureScope.ENTIRE_SCREEN.name) ?: return null,
+            bubbleMode = stringField(
+                "bubbleMode", BubbleMode.AUTO_HIDE.name) ?: return null,
         )
     }
 
@@ -429,6 +434,7 @@ fun customModeFrom(
     micGain = settings.micGain,
     internalGain = settings.internalGain,
     captureScope = settings.captureScope.name,
+    bubbleMode = settings.bubbleMode.name,
 )
 
 /**
@@ -450,4 +456,6 @@ fun CustomMode.applyTo(base: RecordingSettings): RecordingSettings = base.copy(
     internalGain = if (internalGain.isFinite()) internalGain.coerceIn(0f, 10f) else base.internalGain,
     captureScope = CaptureScope.entries.firstOrNull { it.name == captureScope }
         ?: base.captureScope,
+    bubbleMode = BubbleMode.entries.firstOrNull { it.name == bubbleMode }
+        ?: base.bubbleMode,
 )

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Launcher/widget labels only; in-app core strings live in core/Strings.kt. -->
+<resources>
+    <string name="app_name">Leklaro Recorder</string>
+    <string name="tile_label">Bildschirm aufnehmen</string>
+    <string name="shortcut_record">Aufnehmen</string>
+    <string name="shortcut_record_long">Aufnahme starten (Zustimmungsdialog öffnet sich)</string>
+    <string name="shortcut_library">Bibliothek</string>
+    <string name="shortcut_library_long">Aufnahme-Bibliothek öffnen</string>
+    <string name="shortcut_screenshot">Screenshot</string>
+    <string name="shortcut_screenshot_long">Screenshot (während der Aufnahme)</string>
+    <string name="widget_desc">Leklaro Recorder öffnen: aufnehmen oder Bibliothek durchsuchen</string>
+</resources>

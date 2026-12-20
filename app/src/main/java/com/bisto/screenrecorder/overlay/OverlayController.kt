@@ -7,6 +7,7 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.Gravity
 import android.view.MotionEvent
@@ -15,17 +16,50 @@ import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.bisto.screenrecorder.core.BubbleButton
+import com.bisto.screenrecorder.core.BubbleConfig
+import com.bisto.screenrecorder.core.BubbleEdge
+import com.bisto.screenrecorder.core.BubbleMode
+import com.bisto.screenrecorder.core.BubbleSessionPhase
+import com.bisto.screenrecorder.core.BubbleVisibilityLogic
+import com.bisto.screenrecorder.core.BubbleVisibilityState
+import com.bisto.screenrecorder.core.BubbleWakeSource
 import com.bisto.screenrecorder.core.Format
 import kotlin.math.abs
 
 /**
- * Floating recording controls (draggable bubble).
+ * Floating recording controls (draggable bubble) with 1.5.0 visibility modes.
  *
- * This is a *visible* indicator as much as a control: while recording, the
- * bubble with its red dot + timer stays on screen so recording is never
- * hidden. It can be minimised to the dot, but the persistent notification
- * remains regardless. Requires SYSTEM_ALERT_WINDOW; if the user declines,
- * recording still works with notification controls only.
+ * Thin view layer over [BubbleVisibilityLogic] (pure, unit-tested):
+ *  - ALWAYS: pill on screen all session (previous behaviour).
+ *  - AUTO_HIDE (default): pill shrinks to a tiny dot on the configured edge
+ *    after the idle timeout; tap the dot / shake (if enabled) / notification
+ *    "Show controls" wakes it, expanded, and idle re-hides it. The dot is a
+ *    real window and WILL appear in entire-screen recordings — auto-hide is
+ *    less visible, not invisible.
+ *  - HIDDEN: no bubble window at all while recording (view removed from the
+ *    WindowManager), so it cannot appear in the video. Wake temporarily via
+ *    notification / QS / shake (if enabled); idle re-hides.
+ *
+ * Countdown numerals are shown only in ALWAYS mode; in AUTO_HIDE the
+ * countdown is just the edge dot, in HIDDEN nothing. Drawing, facecam,
+ * watermark and captions are separate overlays and are unaffected.
+ *
+ * FLAG_SECURE / TYPE_ACCESSIBILITY_OVERLAY capture exclusion was
+ * investigated and deliberately not used — see the rationale in
+ * core/BubbleVisibility.kt. The persistent notification remains in every
+ * mode; recording is never stealth.
+ *
+ * Requires SYSTEM_ALERT_WINDOW; if the user declines, recording still works
+ * with notification controls only (state machine still runs, nothing
+ * attaches, and granting the permission mid-session lets the next
+ * wake/tick attach).
+ *
+ * All view mutation happens on the main thread: public methods post there
+ * when called from the recorder's timer/countdown threads. [wake]/[onShake]
+ * return their result synchronously and so must be called on the main
+ * thread (notification actions and ShakeWatcher both are); off-main calls
+ * are posted and return false.
  */
 class OverlayController(
     private val context: Context,
@@ -35,81 +69,273 @@ class OverlayController(
     private val onScreenshot: () -> Unit = {},
     private val onBookmark: () -> Unit = {},
     private val onFacecam: () -> Unit = {},
+    config: BubbleConfig = BubbleConfig(),
+    private val onVisibilityChanged: (BubbleVisibilityState) -> Unit = {},
 ) {
+    private var config: BubbleConfig = config
+    private val logic = BubbleVisibilityLogic(config.mode, config.safeIdleSeconds)
+
     private val windowManager =
         context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-    // All view mutation must happen on the main thread: the recorder's
-    // timer/countdown threads call update() and would otherwise throw
-    // CalledFromWrongThreadException and kill the app mid-recording.
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    // Main-thread-only view state.
     private var root: LinearLayout? = null
     private var timerView: TextView? = null
     private var pauseButton: Button? = null
     private var expandedPanel: LinearLayout? = null
     private var toolsPanel: LinearLayout? = null
     private var params: WindowManager.LayoutParams? = null
+    private var bubbleAttached = false
+    private var lastBubbleX = Int.MIN_VALUE
+    private var lastBubbleY = Int.MIN_VALUE
+
+    private var dotView: View? = null
+    private var dotParams: WindowManager.LayoutParams? = null
+    private var dotAttached = false
+    private var lastDotX = Int.MIN_VALUE
+    private var lastDotY = Int.MIN_VALUE
+    private var dotY: Int = -1 // px; -1 = derive from bubble position
+
     private var expanded = false
     private var paused = false
+    private var countdownLeftSec = 0
+    private var sessionPhase = BubbleSessionPhase.ENDED
+    private var sessionActive = false
+    private var lastNotifiedState: BubbleVisibilityState? = null
 
-    val isShowing: Boolean get() = root != null
+    /** Full pill currently on screen. */
+    val isShowing: Boolean get() = logic.state == BubbleVisibilityState.VISIBLE
 
-    fun show() {
-        if (Looper.myLooper() != Looper.getMainLooper()) {
-            mainHandler.post { show() }
+    /** Any bubble window (pill or edge dot) currently attached. */
+    val isAttached: Boolean get() = logic.isViewAttached
+
+    val visibilityState: BubbleVisibilityState get() = logic.state
+
+    val mode: BubbleMode get() = logic.mode
+
+    private fun nowMs(): Long = SystemClock.elapsedRealtime()
+
+    private fun onMain(block: () -> Unit): Boolean {
+        if (Looper.myLooper() == Looper.getMainLooper()) return false
+        mainHandler.post(block)
+        return true
+    }
+
+    /**
+     * Begin a session. [countdown] true when a countdown precedes encoding
+     * (AUTO_HIDE starts as the edge dot, HIDDEN as nothing, ALWAYS shows
+     * the countdown numerals).
+     */
+    fun show(countdown: Boolean = false) {
+        if (onMain { show(countdown) }) return
+        if (sessionActive) {
+            render()
             return
         }
-        if (root != null) return
-        if (!Settings.canDrawOverlays(context)) return
+        sessionActive = true
+        paused = false
+        expanded = false
+        countdownLeftSec = 0
+        sessionPhase =
+            if (countdown) BubbleSessionPhase.COUNTDOWN else BubbleSessionPhase.RECORDING
+        try {
+            buildViews()
+        } catch (t: Throwable) {
+            // Overlay is optional; never let it kill a recording.
+            root = null
+            dotView = null
+        }
+        logic.onSessionStart(nowMs(), sessionPhase)
+        render()
+    }
 
+    /** Countdown finished / encoding began. Idempotent. */
+    fun onRecordingStarted() {
+        if (onMain { onRecordingStarted() }) return
+        if (!sessionActive) return
+        countdownLeftSec = 0
+        if (sessionPhase == BubbleSessionPhase.COUNTDOWN) {
+            sessionPhase = BubbleSessionPhase.RECORDING
+        }
+        logic.onRecordingStarted(nowMs())
+        render()
+    }
+
+    /**
+     * Bring a dot/hidden bubble back, expanded. Returns true only when
+     * this call woke it. Main thread only for a meaningful result.
+     */
+    fun wake(source: BubbleWakeSource): Boolean {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { wake(source) }
+            return false
+        }
+        if (!sessionActive) return false
+        val woke = logic.onWake(source, nowMs(), config.shakeWakeEnabled)
+        if (woke) {
+            expanded = true
+            // Wake hugging the configured edge, level with the dot.
+            val metrics = context.resources.displayMetrics
+            val approxWidth = root?.width?.takeIf { it > 0 }
+                ?: (200 * metrics.density).toInt()
+            params?.x = when (config.edge) {
+                BubbleEdge.LEFT -> (8 * metrics.density).toInt()
+                BubbleEdge.RIGHT ->
+                    (metrics.widthPixels - approxWidth - (8 * metrics.density).toInt())
+                        .coerceAtLeast(0)
+            }
+            render()
+        }
+        return woke
+    }
+
+    /**
+     * Shake gesture: wakes when shake-to-wake is enabled and the bubble is
+     * not visible. Returns true when it woke, so the service can give wake
+     * precedence over shake-to-stop.
+     */
+    fun onShake(): Boolean = wake(BubbleWakeSource.SHAKE)
+
+    /** Live mode switch; appearance settings apply from the next session. */
+    fun setMode(newMode: BubbleMode) {
+        if (onMain { setMode(newMode) }) return
+        config = config.copy(mode = newMode)
+        logic.onModeChange(newMode, nowMs(), sessionPhase)
+        if (logic.state != BubbleVisibilityState.VISIBLE) expanded = false
+        render()
+    }
+
+    fun update(elapsedMs: Long, isPaused: Boolean, countdownLeftSec: Int = 0) {
+        if (onMain { update(elapsedMs, isPaused, countdownLeftSec) }) return
+        if (!sessionActive) return
+        val wasCountdown = this.countdownLeftSec > 0
+        this.countdownLeftSec = countdownLeftSec
+        when {
+            countdownLeftSec > 0 -> sessionPhase = BubbleSessionPhase.COUNTDOWN
+            wasCountdown -> {
+                // Countdown just ended (service may also call
+                // onRecordingStarted explicitly; both are idempotent).
+                sessionPhase = BubbleSessionPhase.RECORDING
+                logic.onRecordingStarted(nowMs())
+            }
+            isPaused -> sessionPhase = BubbleSessionPhase.PAUSED
+            else -> sessionPhase = BubbleSessionPhase.RECORDING
+        }
+        if (isPaused != paused) {
+            paused = isPaused
+            if (isPaused) logic.onPause(nowMs()) else logic.onResume(nowMs())
+        }
+        timerView?.text = when {
+            countdownLeftSec > 0 && logic.showsCountdownText ->
+                "Starting in $countdownLeftSec…"
+            countdownLeftSec > 0 -> "Ready…" // numerals hidden in AUTO/HIDDEN
+            isPaused -> "⏸ ${Format.duration(elapsedMs)}"
+            else -> Format.duration(elapsedMs)
+        }
+        pauseButton?.text = if (isPaused) "Resume" else "Pause"
+        // Timer updates double as the idle check (handler is the primary).
+        logic.onTick(nowMs(), sessionPhase)
+        render()
+    }
+
+    /** End the session: remove every bubble window. */
+    fun hide() {
+        if (onMain { hide() }) return
+        sessionActive = false
+        sessionPhase = BubbleSessionPhase.ENDED
+        mainHandler.removeCallbacks(idleRunnable)
+        logic.onSessionEnd()
+        detachBubble()
+        detachDot()
+        root = null
+        timerView = null
+        pauseButton = null
+        expandedPanel = null
+        toolsPanel = null
+        params = null
+        dotView = null
+        dotParams = null
+        dotY = -1
+        expanded = false
+        notifyVisibilityChanged()
+    }
+
+    // ---------------- view construction ----------------
+
+    private fun buildViews() {
         val density = context.resources.displayMetrics.density
         fun dp(v: Int) = (v * density).toInt()
+        val sizeDp = config.safeSizeDp
+        val bgColor = BubbleConfig.applyOpacity(config.colorArgb, config.safeOpacity)
+        val textColor =
+            if (BubbleConfig.isLightColor(config.colorArgb)) Color.rgb(7, 24, 46)
+            else Color.WHITE
+        val timerTextSp = (sizeDp * 0.27f).coerceIn(12f, 20f)
 
         val bubble = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(sizeDp)
             setPadding(dp(12), dp(8), dp(12), dp(8))
             background = GradientDrawable().apply {
-                cornerRadius = dp(28).toFloat()
-                setColor(Color.argb(235, 7, 24, 46)) // Leklaro navy
+                cornerRadius = dp(sizeDp / 2).toFloat()
+                setColor(bgColor)
                 setStroke(dp(1), Color.rgb(34, 211, 238))
             }
         }
         val dot = TextView(context).apply {
             text = "●"
             setTextColor(Color.rgb(251, 113, 133))
-            textSize = 16f
+            textSize = timerTextSp + 1f
         }
         timerView = TextView(context).apply {
             text = "00:00"
-            setTextColor(Color.WHITE)
-            textSize = 15f
+            setTextColor(textColor)
+            textSize = timerTextSp
             setPadding(dp(6), 0, 0, 0)
         }
         bubble.addView(dot)
         bubble.addView(timerView)
+
+        fun controlButton(label: String, action: () -> Unit) = Button(context).apply {
+            text = label
+            setOnClickListener {
+                logic.onUserInteraction(nowMs())
+                try { action() } catch (_: Throwable) {}
+                scheduleIdleCheck()
+            }
+        }
 
         expandedPanel = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             visibility = View.GONE
             setPadding(0, dp(8), 0, 0)
         }
-        pauseButton = Button(context).apply {
-            text = "Pause"
-            setOnClickListener { onPauseResume() }
+        if (BubbleButton.PAUSE in config.buttons) {
+            pauseButton = controlButton("Pause") { onPauseResume() }
+            expandedPanel?.addView(pauseButton)
         }
-        val stopButton = Button(context).apply {
-            text = "■ Stop"
-            setOnClickListener { onStop() }
+        if (BubbleButton.STOP in config.buttons) {
+            expandedPanel?.addView(controlButton("■ Stop") { onStop() })
         }
-        val minimiseButton = Button(context).apply {
+        // Minimise always present: collapses in ALWAYS, goes to the dot in
+        // AUTO_HIDE, fully hides in HIDDEN — the way back is wake sources.
+        expandedPanel?.addView(Button(context).apply {
             text = "—"
-            setOnClickListener { setExpanded(false) }
-        }
-        expandedPanel?.addView(pauseButton)
-        expandedPanel?.addView(stopButton)
-        expandedPanel?.addView(minimiseButton)
+            contentDescription = when (config.mode) {
+                BubbleMode.ALWAYS -> "Collapse controls"
+                BubbleMode.AUTO_HIDE -> "Shrink controls to edge dot"
+                BubbleMode.HIDDEN -> "Hide controls"
+            }
+            setOnClickListener {
+                logic.onMinimise(nowMs())
+                expanded = false
+                render()
+            }
+        })
 
-        // V2 creator tools row: drawing, screenshot, bookmark, facecam.
+        // Creator tools row, filtered to the user's chosen buttons.
         toolsPanel = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             visibility = View.GONE
@@ -119,42 +345,196 @@ class OverlayController(
             text = label
             textSize = 12f
             setOnClickListener {
+                logic.onUserInteraction(nowMs())
                 try { action() } catch (_: Throwable) {}
+                scheduleIdleCheck()
             }
         }
-        toolsPanel?.addView(toolButton("✏ Draw") { onDraw() })
-        toolsPanel?.addView(toolButton("📷 Shot") { onScreenshot() })
-        toolsPanel?.addView(toolButton("🔖 Mark") { onBookmark() })
-        toolsPanel?.addView(toolButton("🎥 Face") { onFacecam() })
+        if (BubbleButton.DRAW in config.buttons) {
+            toolsPanel?.addView(toolButton("✏ Draw") { onDraw() })
+        }
+        if (BubbleButton.SCREENSHOT in config.buttons) {
+            toolsPanel?.addView(toolButton("📷 Shot") { onScreenshot() })
+        }
+        if (BubbleButton.BOOKMARK in config.buttons) {
+            toolsPanel?.addView(toolButton("🔖 Mark") { onBookmark() })
+        }
+        if (BubbleButton.FACECAM in config.buttons) {
+            toolsPanel?.addView(toolButton("🎥 Face") { onFacecam() })
+        }
 
-        val container = LinearLayout(context).apply {
+        root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             addView(bubble)
             addView(expandedPanel)
             addView(toolsPanel)
         }
-        root = container
 
-        params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT
-        ).apply {
+        val metrics = context.resources.displayMetrics
+        params = overlayParams().apply {
             gravity = Gravity.TOP or Gravity.START
-            x = dp(16)
+            x = when (config.edge) {
+                BubbleEdge.LEFT -> dp(16)
+                BubbleEdge.RIGHT -> (metrics.widthPixels - dp(200)).coerceAtLeast(0)
+            }
             y = dp(120)
         }
-
         attachDrag(bubble)
+
+        // Tiny edge dot for AUTO_HIDE: solid disc in the bubble colour with
+        // a red centre, so it still reads as "recording" at a glance.
+        val dotSizePx = dp(config.edgeDotDp)
+        dotView = View(context).apply {
+            contentDescription = "Show recording controls"
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(bgColor)
+                setStroke(dp(2), Color.rgb(251, 113, 133))
+            }
+            layoutParams = LinearLayout.LayoutParams(dotSizePx, dotSizePx)
+        }
+        dotParams = overlayParams().apply {
+            width = dotSizePx
+            height = dotSizePx
+            gravity = Gravity.TOP or Gravity.START
+        }
+        attachDotTouch(dotView!!)
+    }
+
+    private fun overlayParams() = WindowManager.LayoutParams(
+        WindowManager.LayoutParams.WRAP_CONTENT,
+        WindowManager.LayoutParams.WRAP_CONTENT,
+        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+        PixelFormat.TRANSLUCENT,
+    )
+
+    // ---------------- render / attach-detach ----------------
+
+    private val idleRunnable = Runnable {
+        if (!sessionActive) return@Runnable
+        logic.onTick(nowMs(), sessionPhase)
+        render()
+    }
+
+    private fun scheduleIdleCheck() {
+        mainHandler.removeCallbacks(idleRunnable)
+        if (!sessionActive) return
+        val remaining = logic.idleRemainingMs(nowMs(), sessionPhase) ?: return
+        // +50 ms so the tick lands just past the deadline, not before it.
+        mainHandler.postDelayed(idleRunnable, remaining + 50L)
+    }
+
+    /** Make the attached windows match [logic.state]. Main thread only. */
+    private fun render() {
+        if (!sessionActive) return
+        when (logic.state) {
+            BubbleVisibilityState.VISIBLE -> {
+                detachDot()
+                attachBubble()
+            }
+            BubbleVisibilityState.EDGE_DOT -> {
+                expanded = false
+                detachBubble()
+                attachDot()
+            }
+            BubbleVisibilityState.HIDDEN -> {
+                expanded = false
+                detachBubble()
+                detachDot()
+            }
+        }
+        applyExpanded()
+        notifyVisibilityChanged()
+        scheduleIdleCheck()
+    }
+
+    private fun attachBubble() {
+        val view = root ?: return
+        val p = params ?: return
+        if (!Settings.canDrawOverlays(context)) return
+        val metrics = context.resources.displayMetrics
+        // Wake near the dot the user tapped / the configured edge.
+        if (dotY >= 0) p.y = dotY
+        p.x = p.x.coerceIn(0, (metrics.widthPixels - view.width).coerceAtLeast(0))
+        p.y = BubbleConfig.clampY(p.y, metrics.heightPixels, view.height)
         try {
-            windowManager.addView(container, params)
-        } catch (t: Throwable) {
-            root = null
+            if (bubbleAttached) {
+                // render() runs on every timer update; only relayout when
+                // the position actually changed (never fight a drag).
+                if (p.x != lastBubbleX || p.y != lastBubbleY) {
+                    windowManager.updateViewLayout(view, p)
+                }
+            } else {
+                windowManager.addView(view, p)
+                bubbleAttached = true
+            }
+            lastBubbleX = p.x
+            lastBubbleY = p.y
+        } catch (_: Throwable) {
+            bubbleAttached = false
         }
     }
+
+    private fun detachBubble() {
+        val view = root ?: return
+        if (!bubbleAttached) return
+        // Remember where the pill was so the dot/wake stay in place.
+        params?.let { dotY = it.y }
+        try { windowManager.removeView(view) } catch (_: Throwable) {}
+        bubbleAttached = false
+    }
+
+    private fun attachDot() {
+        val view = dotView ?: return
+        val p = dotParams ?: return
+        if (!Settings.canDrawOverlays(context)) return
+        val metrics = context.resources.displayMetrics
+        if (dotY < 0) dotY = params?.y ?: (120 * metrics.density).toInt()
+        p.x = BubbleConfig.edgeDotX(config.edge, metrics.widthPixels, p.width)
+        p.y = BubbleConfig.clampY(dotY, metrics.heightPixels, p.height)
+        dotY = p.y
+        try {
+            if (dotAttached) {
+                if (p.x != lastDotX || p.y != lastDotY) {
+                    windowManager.updateViewLayout(view, p)
+                }
+            } else {
+                windowManager.addView(view, p)
+                dotAttached = true
+            }
+            lastDotX = p.x
+            lastDotY = p.y
+        } catch (_: Throwable) {
+            dotAttached = false
+        }
+    }
+
+    private fun detachDot() {
+        val view = dotView ?: return
+        if (!dotAttached) return
+        dotParams?.let { dotY = it.y }
+        try { windowManager.removeView(view) } catch (_: Throwable) {}
+        dotAttached = false
+    }
+
+    private fun applyExpanded() {
+        val showPanels = expanded && logic.state == BubbleVisibilityState.VISIBLE
+        expandedPanel?.visibility = if (showPanels) View.VISIBLE else View.GONE
+        val hasTools = (toolsPanel?.childCount ?: 0) > 0
+        toolsPanel?.visibility =
+            if (showPanels && hasTools) View.VISIBLE else View.GONE
+    }
+
+    private fun notifyVisibilityChanged() {
+        val state = logic.state
+        if (state == lastNotifiedState) return
+        lastNotifiedState = state
+        try { onVisibilityChanged(state) } catch (_: Throwable) {}
+    }
+
+    // ---------------- touch ----------------
 
     private fun attachDrag(handle: View) {
         var startX = 0
@@ -169,6 +549,7 @@ class OverlayController(
                     startX = p.x; startY = p.y
                     touchX = event.rawX; touchY = event.rawY
                     moved = false
+                    logic.onUserInteraction(nowMs())
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
@@ -176,17 +557,33 @@ class OverlayController(
                     val dy = (event.rawY - touchY).toInt()
                     if (abs(dx) > 12 || abs(dy) > 12) moved = true
                     if (moved) {
-                        p.x = startX + dx
-                        p.y = startY + dy
+                        val metrics = context.resources.displayMetrics
+                        p.x = (startX + dx).coerceIn(
+                            0, (metrics.widthPixels - (root?.width ?: 0))
+                                .coerceAtLeast(0))
+                        p.y = BubbleConfig.clampY(
+                            startY + dy, metrics.heightPixels, root?.height ?: 0)
+                        dotY = p.y
                         root?.let {
-                            try { windowManager.updateViewLayout(it, p) }
-                            catch (_: Throwable) {}
+                            if (bubbleAttached) {
+                                try { windowManager.updateViewLayout(it, p) }
+                                catch (_: Throwable) {}
+                            }
                         }
                     }
                     true
                 }
                 MotionEvent.ACTION_UP -> {
-                    if (!moved) setExpanded(!expanded) // tap toggles controls
+                    logic.onUserInteraction(nowMs())
+                    if (!moved) {
+                        expanded = !expanded // tap toggles controls
+                        applyExpanded()
+                    }
+                    scheduleIdleCheck()
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    scheduleIdleCheck()
                     true
                 }
                 else -> false
@@ -194,41 +591,41 @@ class OverlayController(
         }
     }
 
-    private fun setExpanded(value: Boolean) {
-        expanded = value
-        expandedPanel?.visibility = if (value) View.VISIBLE else View.GONE
-        toolsPanel?.visibility = if (value) View.VISIBLE else View.GONE
-    }
-
-    fun update(elapsedMs: Long, isPaused: Boolean, countdownLeftSec: Int = 0) {
-        if (Looper.myLooper() != Looper.getMainLooper()) {
-            mainHandler.post { update(elapsedMs, isPaused, countdownLeftSec) }
-            return
+    /** Dot: tap wakes expanded; vertical drag repositions along the edge. */
+    private fun attachDotTouch(dot: View) {
+        var startY = 0
+        var touchY = 0f
+        var moved = false
+        dot.setOnTouchListener { _, event ->
+            val p = dotParams ?: return@setOnTouchListener false
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    startY = p.y
+                    touchY = event.rawY
+                    moved = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dy = (event.rawY - touchY).toInt()
+                    if (abs(dy) > 12) moved = true
+                    if (moved) {
+                        val metrics = context.resources.displayMetrics
+                        p.y = BubbleConfig.clampY(startY + dy, metrics.heightPixels, p.height)
+                        dotY = p.y
+                        if (dotAttached) {
+                            try { windowManager.updateViewLayout(dot, p) }
+                            catch (_: Throwable) {}
+                        }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!moved) wake(BubbleWakeSource.TAP_DOT)
+                    true
+                }
+                else -> false
+            }
         }
-        paused = isPaused
-        timerView?.text = when {
-            countdownLeftSec > 0 -> "Starting in $countdownLeftSec…"
-            isPaused -> "⏸ ${Format.duration(elapsedMs)}"
-            else -> Format.duration(elapsedMs)
-        }
-        pauseButton?.text = if (isPaused) "Resume" else "Pause"
-    }
-
-    fun hide() {
-        if (Looper.myLooper() != Looper.getMainLooper()) {
-            mainHandler.post { hide() }
-            return
-        }
-        root?.let {
-            try { windowManager.removeView(it) } catch (_: Throwable) {}
-        }
-        root = null
-        timerView = null
-        pauseButton = null
-        expandedPanel = null
-        toolsPanel = null
-        params = null
-        expanded = false
     }
 
     companion object {
